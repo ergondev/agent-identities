@@ -71,6 +71,22 @@ impl AuthScheme {
             Self::CustomPlugin(name) => format!("custom:{name}"),
         }
     }
+
+    /// Returns `true` for schemes that support write-ahead refresh token rotation.
+    pub fn is_rotatable(&self) -> bool {
+        matches!(
+            self,
+            Self::OAuth2Rotating | Self::OidcFederated | Self::CustomPlugin(_)
+        )
+    }
+
+    /// Returns `true` for static/long-lived schemes that must never be handed out as leases.
+    pub fn is_static_lease_forbidden(&self) -> bool {
+        matches!(
+            self,
+            Self::ApiKey | Self::Mtls | Self::CookieCsrf | Self::BrokerCredentials
+        )
+    }
 }
 
 impl fmt::Display for AuthScheme {
@@ -144,7 +160,11 @@ pub struct ConnectedAccount {
     pub custody_mode: CustodyMode,
     pub rotation_state: RotationState,
     pub token_generation: u64,
+    #[serde(default)]
+    pub fencing_token: u64,
     pub allowed_upstreams: Vec<String>,
+    #[serde(default)]
+    pub granted_scopes: Vec<String>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,6 +210,9 @@ impl ConnectedAccount {
         for upstream in &self.allowed_upstreams {
             validate_endpoint_url("allowed_upstreams", upstream, allow_loopback_http)?;
         }
+        for scope in &self.granted_scopes {
+            validate_no_control_chars("granted_scopes", scope)?;
+        }
         for (k, v) in &self.metadata {
             validate_no_control_chars("metadata.key", k)?;
             validate_no_control_chars("metadata.value", v)?;
@@ -211,6 +234,7 @@ impl ConnectedAccount {
             rotation_state: self.rotation_state,
             token_generation: self.token_generation,
             allowed_upstreams: self.allowed_upstreams.clone(),
+            granted_scopes: self.granted_scopes.clone(),
             access_token_expires_at: self.access_token_expires_at,
             updated_at: self.updated_at,
         }
@@ -228,6 +252,8 @@ pub struct AccountSummary {
     pub rotation_state: RotationState,
     pub token_generation: u64,
     pub allowed_upstreams: Vec<String>,
+    #[serde(default)]
+    pub granted_scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token_expires_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,

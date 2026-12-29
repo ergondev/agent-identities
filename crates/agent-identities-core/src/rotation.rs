@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::Utc;
 use tokio::sync::Mutex;
@@ -11,6 +11,9 @@ use crate::error::{RotationError, StoreError};
 use crate::model::{AuditEvent, ConnectedAccount, RotationState, SecretString};
 use crate::plugin::{PluginRegistry, RefreshRequest, UpstreamRefreshError};
 use crate::store::{AccountStore, BeginRotationRequest, CommitRotationRequest};
+
+/// Default timeout for upstream `AuthPlugin::refresh` calls.
+pub const DEFAULT_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Summary returned after a successful refresh rotation.
 #[derive(Debug, Clone)]
@@ -27,19 +30,23 @@ pub struct RotationResult {
 ///
 /// Protocol:
 /// 1. Acquire a per-account mutex so concurrent refreshes coalesce instead of racing.
-/// 2. Re-read the account; if `min_generation` is already satisfied, return a coalesced result.
-/// 3. Persist `PendingRotation` (with `rotation_id`, `idempotency_key`, `fencing_token`) before
-///    contacting the upstream provider.
-/// 4. Invoke `AuthPlugin::refresh(...)`.
-/// 5. Durably commit the new encrypted tokens + incremented `token_generation` + `Active` state.
-/// 6. If the upstream outcome is indeterminate or the store commit fails/is `in_doubt`, mark
-///    `RecoveryNeeded` and fail closed so a consumed single-use refresh token is never silently lost.
+/// 2. Re-read the account; if `observed_generation` is already satisfied, return coalesced.
+/// 3. Verify the account is `Active` and its scheme is rotatable (`NotRotatable` otherwise).
+/// 4. Decrypt current secret envelopes BEFORE entering `PendingRotation` so a missing or wrong
+///    master key never strands the account.
+/// 5. Persist `PendingRotation` (with store-allocated monotonic `fencing_token`, `rotation_id`,
+///    and `idempotency_key`) before contacting the upstream provider.
+/// 6. Invoke `AuthPlugin::refresh(...)` with a bounded timeout.
+/// 7. Durably commit the new encrypted tokens + incremented `token_generation` + `Active` state
+///    using CAS on `(account_id, generation, rotation_state, pending_rotation_id, fencing_token)`.
+/// 8. If the upstream outcome is indeterminate, times out, or store commit fails/`in_doubt`,
+///    conditionally mark `RecoveryNeeded` for that exact `(generation, rotation_id)` and fail closed.
 pub struct RotationCoordinator {
     store: Arc<dyn AccountStore>,
     keyring: Arc<EnvelopeKeyring>,
     plugins: Arc<PluginRegistry>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    fencing_counter: AtomicU64,
+    refresh_timeout: Duration,
 }
 
 impl RotationCoordinator {
@@ -53,8 +60,13 @@ impl RotationCoordinator {
             keyring,
             plugins,
             locks: Mutex::new(HashMap::new()),
-            fencing_counter: AtomicU64::new(1),
+            refresh_timeout: DEFAULT_REFRESH_TIMEOUT,
         }
+    }
+
+    pub fn with_refresh_timeout(mut self, timeout: Duration) -> Self {
+        self.refresh_timeout = timeout;
+        self
     }
 
     async fn account_lock(&self, account_id: &str) -> Arc<Mutex<()>> {
@@ -65,10 +77,6 @@ impl RotationCoordinator {
     }
 
     /// Rotate an account's credentials using the write-ahead commit protocol.
-    ///
-    /// If `observed_generation` is `Some(g)` and the stored account is already at a generation
-    /// strictly greater than `g` (in `Active` state), the caller is coalesced onto the already
-    /// completed rotation without hitting the upstream provider again.
     pub async fn rotate(
         &self,
         account_id: &str,
@@ -100,6 +108,14 @@ impl RotationCoordinator {
             });
         }
 
+        // M2: Reject non-rotatable schemes BEFORE entering PendingRotation.
+        if !account.scheme.is_rotatable() {
+            return Err(RotationError::NotRotatable {
+                account_id: account.account_id,
+                scheme: account.scheme.as_key(),
+            });
+        }
+
         if account.rotation_state != RotationState::Active {
             return Err(RotationError::InvalidState {
                 account_id: account.account_id,
@@ -114,6 +130,19 @@ impl RotationCoordinator {
                     scheme: account.scheme.as_key(),
                 })?;
 
+        // M1: Decrypt current refresh token and client secret BEFORE calling begin_rotation
+        // so a missing/wrong master key never strands the account in PendingRotation.
+        let current_refresh_token = self.decrypt_optional_secret(
+            &account,
+            "refresh_token",
+            account.encrypted_refresh_token.as_ref(),
+        )?;
+        let client_secret = self.decrypt_optional_secret(
+            &account,
+            "client_secret",
+            account.encrypted_client_secret.as_ref(),
+        )?;
+
         let prev_generation = account.token_generation;
         let new_generation = prev_generation.saturating_add(1);
         let rotation_id = Uuid::new_v4().to_string();
@@ -121,16 +150,14 @@ impl RotationCoordinator {
             "rot-{}-{}-{}",
             account.account_id, prev_generation, rotation_id
         );
-        let fencing_token = self.fencing_counter.fetch_add(1, Ordering::SeqCst);
         let started_at = Utc::now();
 
-        // Step 1: Write-ahead persistence of PendingRotation BEFORE calling upstream.
+        // Step 1: Write-ahead persistence of PendingRotation (store allocates monotonic fencing_token).
         let begin_req = BeginRotationRequest {
             account_id: account.account_id.clone(),
             expected_generation: prev_generation,
             rotation_id: rotation_id.clone(),
             idempotency_key: idempotency_key.clone(),
-            fencing_token,
             started_at,
         };
         let pending_account = match self.store.begin_rotation(&begin_req).await {
@@ -139,7 +166,13 @@ impl RotationCoordinator {
                 let msg = format!("begin_rotation outcome indeterminate: {reason}");
                 let _ = self
                     .store
-                    .mark_recovery_needed(account_id, &msg, Utc::now())
+                    .mark_recovery_needed(
+                        account_id,
+                        prev_generation,
+                        &rotation_id,
+                        &msg,
+                        Utc::now(),
+                    )
                     .await;
                 return Err(RotationError::RecoveryNeeded {
                     account_id: account_id.to_string(),
@@ -149,36 +182,34 @@ impl RotationCoordinator {
             Err(e) => return Err(RotationError::Store(e)),
         };
 
-        // Decrypt current refresh token and client secret (if present) using current generation AAD.
-        let current_refresh_token = self.decrypt_optional_secret(
-            &pending_account,
-            "refresh_token",
-            pending_account.encrypted_refresh_token.as_ref(),
-        )?;
-        let client_secret = self.decrypt_optional_secret(
-            &pending_account,
-            "client_secret",
-            pending_account.encrypted_client_secret.as_ref(),
-        )?;
+        let fencing_token = pending_account.fencing_token;
 
-        // Step 2: Call upstream AuthPlugin::refresh.
-        let refresh_res = plugin
-            .refresh(RefreshRequest {
+        // Step 2: Call upstream AuthPlugin::refresh with bounded timeout (M1).
+        let refresh_res = tokio::time::timeout(
+            self.refresh_timeout,
+            plugin.refresh(RefreshRequest {
                 account: &pending_account,
                 current_refresh_token: current_refresh_token.as_ref(),
                 client_secret: client_secret.as_ref(),
                 rotation_id: &rotation_id,
                 idempotency_key: &idempotency_key,
-            })
-            .await;
+            }),
+        )
+        .await;
 
         let outcome = match refresh_res {
-            Ok(o) => o,
-            Err(UpstreamRefreshError::Indeterminate(reason)) => {
-                let msg = format!("upstream refresh outcome indeterminate: {reason}");
+            Ok(Ok(o)) => o,
+            Err(_elapsed) => {
+                let msg = "upstream refresh timed out; outcome indeterminate".to_string();
                 let _ = self
                     .store
-                    .mark_recovery_needed(account_id, &msg, Utc::now())
+                    .mark_recovery_needed(
+                        account_id,
+                        prev_generation,
+                        &rotation_id,
+                        &msg,
+                        Utc::now(),
+                    )
                     .await;
                 let _ = self
                     .store
@@ -195,13 +226,45 @@ impl RotationCoordinator {
                     reason: msg,
                 });
             }
-            Err(UpstreamRefreshError::Permanent(reason))
-            | Err(UpstreamRefreshError::Transient(reason)) => {
-                // Fail closed: remain/mark RecoveryNeeded until reconciled if a pending rotation exists.
-                let msg = format!("upstream refresh failed after pending_rotation: {reason}");
+            Ok(Err(UpstreamRefreshError::Indeterminate(reason))) => {
+                let msg = format!("upstream refresh outcome indeterminate: {reason}");
                 let _ = self
                     .store
-                    .mark_recovery_needed(account_id, &msg, Utc::now())
+                    .mark_recovery_needed(
+                        account_id,
+                        prev_generation,
+                        &rotation_id,
+                        &msg,
+                        Utc::now(),
+                    )
+                    .await;
+                let _ = self
+                    .store
+                    .record_audit_event(&AuditEvent {
+                        event_id: Uuid::new_v4().to_string(),
+                        account_id: account_id.to_string(),
+                        event_type: "rotation_recovery_needed".to_string(),
+                        detail: msg.clone(),
+                        created_at: Utc::now(),
+                    })
+                    .await;
+                return Err(RotationError::RecoveryNeeded {
+                    account_id: account_id.to_string(),
+                    reason: msg,
+                });
+            }
+            Ok(Err(UpstreamRefreshError::Permanent(reason)))
+            | Ok(Err(UpstreamRefreshError::Transient(reason))) => {
+                let msg = "upstream refresh failed after pending_rotation".to_string();
+                let _ = self
+                    .store
+                    .mark_recovery_needed(
+                        account_id,
+                        prev_generation,
+                        &rotation_id,
+                        &msg,
+                        Utc::now(),
+                    )
                     .await;
                 return Err(RotationError::UpstreamFailed {
                     account_id: account_id.to_string(),
@@ -235,14 +298,14 @@ impl RotationCoordinator {
             },
         };
 
-        // Step 3: Durably commit new envelopes + generation + Active state.
+        // Step 3: Durably commit new envelopes + generation + Active state with full fencing CAS.
         let commit_req = CommitRotationRequest {
             account_id: account_id.to_string(),
             expected_generation: prev_generation,
             new_generation,
             rotation_id: rotation_id.clone(),
             idempotency_key: idempotency_key.clone(),
-            fencing_token,
+            expected_fencing_token: fencing_token,
             encrypted_access_token,
             encrypted_refresh_token,
             access_token_expires_at: outcome.expires_at,
@@ -273,14 +336,18 @@ impl RotationCoordinator {
                 })
             }
             Err(store_err) => {
-                // Critical invariant: provider already consumed the old refresh token.
-                // Never silently drop or overwrite — mark RecoveryNeeded and fail closed.
                 let msg = format!(
                     "commit_rotation failed after upstream refresh (rotation_id={rotation_id}): {store_err}"
                 );
                 let _ = self
                     .store
-                    .mark_recovery_needed(account_id, &msg, Utc::now())
+                    .mark_recovery_needed(
+                        account_id,
+                        prev_generation,
+                        &rotation_id,
+                        &msg,
+                        Utc::now(),
+                    )
                     .await;
                 let _ = self
                     .store
@@ -321,11 +388,10 @@ mod tests {
     use super::*;
     use crate::model::{AuthScheme, CustodyMode, RotationMetadata};
     use crate::plugin::{AuthPlugin, RefreshOutcome};
-    use crate::store::StoreResult;
+    use crate::store::{StoreResult, UpdateEnvelopesCasRequest};
     use async_trait::async_trait;
     use std::collections::BTreeMap;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     struct InMemoryStore {
         accounts: Mutex<HashMap<String, ConnectedAccount>>,
@@ -349,6 +415,17 @@ mod tests {
     impl AccountStore for InMemoryStore {
         async fn get_account(&self, account_id: &str) -> StoreResult<Option<ConnectedAccount>> {
             Ok(self.accounts.lock().await.get(account_id).cloned())
+        }
+
+        async fn insert_account(&self, account: &ConnectedAccount) -> StoreResult<()> {
+            let mut map = self.accounts.lock().await;
+            if map.contains_key(&account.account_id) {
+                return Err(StoreError::AlreadyExists {
+                    account_id: account.account_id.clone(),
+                });
+            }
+            map.insert(account.account_id.clone(), account.clone());
+            Ok(())
         }
 
         async fn upsert_account(&self, account: &ConnectedAccount) -> StoreResult<()> {
@@ -377,11 +454,12 @@ mod tests {
                     reason: "generation or state mismatch".to_string(),
                 });
             }
+            acct.fencing_token = acct.fencing_token.saturating_add(1);
             acct.rotation_state = RotationState::PendingRotation;
             acct.pending_rotation = Some(RotationMetadata {
                 rotation_id: req.rotation_id.clone(),
                 idempotency_key: req.idempotency_key.clone(),
-                fencing_token: req.fencing_token,
+                fencing_token: acct.fencing_token,
                 started_at: req.started_at,
                 last_error_reason: None,
             });
@@ -405,6 +483,20 @@ mod tests {
                 .ok_or_else(|| StoreError::NotFound {
                     account_id: req.account_id.clone(),
                 })?;
+            let pending_id = acct
+                .pending_rotation
+                .as_ref()
+                .map(|p| p.rotation_id.as_str());
+            if acct.token_generation != req.expected_generation
+                || acct.rotation_state != RotationState::PendingRotation
+                || acct.fencing_token != req.expected_fencing_token
+                || pending_id != Some(req.rotation_id.as_str())
+            {
+                return Err(StoreError::Conflict {
+                    account_id: req.account_id.clone(),
+                    reason: "CAS fencing mismatch".to_string(),
+                });
+            }
             acct.token_generation = req.new_generation;
             acct.rotation_state = RotationState::Active;
             acct.encrypted_access_token = Some(req.encrypted_access_token.clone());
@@ -418,18 +510,52 @@ mod tests {
         async fn mark_recovery_needed(
             &self,
             account_id: &str,
+            expected_generation: u64,
+            expected_rotation_id: &str,
             reason: &str,
             updated_at: chrono::DateTime<Utc>,
-        ) -> StoreResult<()> {
+        ) -> StoreResult<bool> {
             let mut map = self.accounts.lock().await;
             if let Some(acct) = map.get_mut(account_id) {
+                let matches = acct.token_generation == expected_generation
+                    && acct.rotation_state == RotationState::PendingRotation
+                    && acct
+                        .pending_rotation
+                        .as_ref()
+                        .is_some_and(|p| p.rotation_id == expected_rotation_id);
+                if !matches {
+                    return Ok(false);
+                }
                 acct.rotation_state = RotationState::RecoveryNeeded;
                 if let Some(ref mut pending) = acct.pending_rotation {
                     pending.last_error_reason = Some(reason.to_string());
                 }
                 acct.updated_at = updated_at;
+                return Ok(true);
             }
+            Ok(false)
+        }
+
+        async fn update_envelopes_cas(&self, _req: &UpdateEnvelopesCasRequest) -> StoreResult<()> {
             Ok(())
+        }
+
+        async fn revoke_account(
+            &self,
+            account_id: &str,
+            updated_at: chrono::DateTime<Utc>,
+        ) -> StoreResult<ConnectedAccount> {
+            let mut map = self.accounts.lock().await;
+            let acct = map
+                .get_mut(account_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    account_id: account_id.to_string(),
+                })?;
+            acct.rotation_state = RotationState::Revoked;
+            acct.encrypted_access_token = None;
+            acct.encrypted_refresh_token = None;
+            acct.updated_at = updated_at;
+            Ok(acct.clone())
         }
 
         async fn record_audit_event(&self, event: &AuditEvent) -> StoreResult<()> {
@@ -473,17 +599,19 @@ mod tests {
         }
     }
 
-    fn seed_account(keyring: &EnvelopeKeyring) -> ConnectedAccount {
+    fn seed_account(keyring: &EnvelopeKeyring, scheme: AuthScheme) -> ConnectedAccount {
         let now = Utc::now();
         ConnectedAccount {
             account_id: "acct-1".to_string(),
             provider: "example".to_string(),
             display_name: "Example Account".to_string(),
-            scheme: AuthScheme::OAuth2Rotating,
+            scheme,
             custody_mode: CustodyMode::ProxyOnly,
             rotation_state: RotationState::Active,
             token_generation: 1,
+            fencing_token: 0,
             allowed_upstreams: vec!["https://api.example.com".to_string()],
+            granted_scopes: vec!["read".to_string()],
             metadata: BTreeMap::new(),
             token_endpoint: Some("https://auth.example.com/token".to_string()),
             client_id: Some("client-123".to_string()),
@@ -500,7 +628,7 @@ mod tests {
             encrypted_client_secret: None,
             encrypted_cookie_header: None,
             encrypted_csrf_token: None,
-            access_token_expires_at: None,
+            access_token_expires_at: Some(now + chrono::Duration::hours(1)),
             pending_rotation: None,
             created_at: now,
             updated_at: now,
@@ -510,7 +638,10 @@ mod tests {
     #[tokio::test]
     async fn crash_after_provider_before_commit_marks_recovery_needed() {
         let keyring = Arc::new(EnvelopeKeyring::generate("k1").unwrap());
-        let store = Arc::new(InMemoryStore::new(seed_account(&keyring)));
+        let store = Arc::new(InMemoryStore::new(seed_account(
+            &keyring,
+            AuthScheme::OAuth2Rotating,
+        )));
         store.fail_commit_in_doubt.store(true, Ordering::SeqCst);
 
         let plugin = Arc::new(CountingOAuthPlugin {
@@ -529,7 +660,6 @@ mod tests {
         assert_eq!(acct.rotation_state, RotationState::RecoveryNeeded);
         assert_eq!(acct.token_generation, 1);
 
-        // Subsequent automatic rotation must fail closed.
         let err2 = coord.rotate("acct-1", Some(1)).await.unwrap_err();
         assert!(matches!(err2, RotationError::InvalidState { .. }));
         assert_eq!(plugin.calls.load(Ordering::SeqCst), 1);
@@ -538,7 +668,10 @@ mod tests {
     #[tokio::test]
     async fn concurrent_refreshes_coalesce_to_single_upstream_call() {
         let keyring = Arc::new(EnvelopeKeyring::generate("k1").unwrap());
-        let store = Arc::new(InMemoryStore::new(seed_account(&keyring)));
+        let store = Arc::new(InMemoryStore::new(seed_account(
+            &keyring,
+            AuthScheme::OAuth2Rotating,
+        )));
 
         let plugin = Arc::new(CountingOAuthPlugin {
             calls: AtomicU64::new(0),
@@ -576,5 +709,63 @@ mod tests {
         assert_eq!(plugin.calls.load(Ordering::SeqCst), 1);
         assert_eq!(fresh, 1);
         assert_eq!(coalesced, 7);
+    }
+
+    #[tokio::test]
+    async fn wrong_key_and_non_rotatable_scheme_fail_before_begin_rotation() {
+        // M1: wrong key must NOT strand account in PendingRotation
+        let seed_kr = EnvelopeKeyring::generate("k1").unwrap();
+        let wrong_kr = Arc::new(EnvelopeKeyring::generate("k2").unwrap());
+        let store = Arc::new(InMemoryStore::new(seed_account(
+            &seed_kr,
+            AuthScheme::OAuth2Rotating,
+        )));
+        let mut plugins = PluginRegistry::new();
+        plugins.register(Arc::new(CountingOAuthPlugin {
+            calls: AtomicU64::new(0),
+            delay: Duration::ZERO,
+        }));
+        let coord = RotationCoordinator::new(store.clone(), wrong_kr, Arc::new(plugins));
+        assert!(matches!(
+            coord.rotate("acct-1", Some(1)).await,
+            Err(RotationError::Core(_))
+        ));
+        let acct = store.get_account("acct-1").await.unwrap().unwrap();
+        assert_eq!(acct.rotation_state, RotationState::Active);
+
+        // M2: ApiKey scheme must return NotRotatable without entering PendingRotation
+        let store2 = Arc::new(InMemoryStore::new(seed_account(
+            &seed_kr,
+            AuthScheme::ApiKey,
+        )));
+        let plugins2 = Arc::new(PluginRegistry::with_defaults());
+        let coord2 = RotationCoordinator::new(store2.clone(), Arc::new(seed_kr), plugins2);
+        assert!(matches!(
+            coord2.rotate("acct-1", Some(1)).await,
+            Err(RotationError::NotRotatable { .. })
+        ));
+        let acct2 = store2.get_account("acct-1").await.unwrap().unwrap();
+        assert_eq!(acct2.rotation_state, RotationState::Active);
+    }
+
+    #[tokio::test]
+    async fn upstream_timeout_marks_recovery_needed() {
+        let keyring = Arc::new(EnvelopeKeyring::generate("k1").unwrap());
+        let store = Arc::new(InMemoryStore::new(seed_account(
+            &keyring,
+            AuthScheme::OAuth2Rotating,
+        )));
+        let mut plugins = PluginRegistry::new();
+        plugins.register(Arc::new(CountingOAuthPlugin {
+            calls: AtomicU64::new(0),
+            delay: Duration::from_millis(200),
+        }));
+        let coord = RotationCoordinator::new(store.clone(), keyring, Arc::new(plugins))
+            .with_refresh_timeout(Duration::from_millis(30));
+
+        let err = coord.rotate("acct-1", Some(1)).await.unwrap_err();
+        assert!(matches!(err, RotationError::RecoveryNeeded { .. }));
+        let acct = store.get_account("acct-1").await.unwrap().unwrap();
+        assert_eq!(acct.rotation_state, RotationState::RecoveryNeeded);
     }
 }

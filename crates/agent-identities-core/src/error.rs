@@ -24,6 +24,9 @@ pub enum CoreError {
     #[error("unknown encryption key id '{kid}'")]
     UnknownKeyId { kid: String },
 
+    #[error("key id '{kid}' already registered with different key material")]
+    KeyConflict { kid: String },
+
     #[error("unsupported envelope version: {version}")]
     UnsupportedEnvelopeVersion { version: u8 },
 
@@ -36,6 +39,9 @@ pub enum CoreError {
 pub enum StoreError {
     #[error("account '{account_id}' not found")]
     NotFound { account_id: String },
+
+    #[error("account '{account_id}' already exists")]
+    AlreadyExists { account_id: String },
 
     #[error("conflict on account '{account_id}': {reason}")]
     Conflict { account_id: String, reason: String },
@@ -55,6 +61,9 @@ pub enum StoreError {
 pub enum RotationError {
     #[error("account '{account_id}' not found")]
     NotFound { account_id: String },
+
+    #[error("account '{account_id}' scheme '{scheme}' is not rotatable")]
+    NotRotatable { account_id: String, scheme: String },
 
     #[error("account '{account_id}' is in state '{state}' and cannot be rotated automatically")]
     InvalidState { account_id: String, state: String },

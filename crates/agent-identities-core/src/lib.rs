@@ -18,4 +18,7 @@ pub use plugin::{
     OAuth2RotatingPlugin, PluginRegistry, RefreshOutcome, RefreshRequest, UpstreamRefreshError,
 };
 pub use rotation::{RotationCoordinator, RotationResult};
-pub use store::{AccountStore, BeginRotationRequest, CommitRotationRequest, StoreResult};
+pub use store::{
+    AccountStore, BeginRotationRequest, CommitRotationRequest, RotationCommitReceipt, StoreResult,
+    UpdateEnvelopesCasRequest,
+};
