@@ -15,10 +15,12 @@ http.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 agent-identities-store.workspace = true
