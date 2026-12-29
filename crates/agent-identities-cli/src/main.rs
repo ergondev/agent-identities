@@ -367,6 +367,17 @@ async fn run() -> Result<(), String> {
                     cli.master_key.as_deref(),
                     cli.master_key_file.as_ref(),
                 )?;
+                let existing = if force {
+                    store
+                        .get_account(&account_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    None
+                };
+                let token_generation = existing
+                    .as_ref()
+                    .map_or(1, |a| a.token_generation.saturating_add(1));
                 let now = Utc::now();
                 let parsed_expiry = match access_token_expires_at {
                     Some(raw) => Some(
@@ -379,7 +390,7 @@ async fn run() -> Result<(), String> {
                 let encrypted_access_token = match access_token {
                     Some(ref tok) => Some(
                         keyring
-                            .encrypt_str(&account_id, "access_token", 1, tok)
+                            .encrypt_str(&account_id, "access_token", token_generation, tok)
                             .map_err(|e| e.to_string())?,
                     ),
                     None => None,
@@ -387,7 +398,7 @@ async fn run() -> Result<(), String> {
                 let encrypted_refresh_token = match refresh_token {
                     Some(ref tok) => Some(
                         keyring
-                            .encrypt_str(&account_id, "refresh_token", 1, tok)
+                            .encrypt_str(&account_id, "refresh_token", token_generation, tok)
                             .map_err(|e| e.to_string())?,
                     ),
                     None => None,
@@ -399,8 +410,8 @@ async fn run() -> Result<(), String> {
                     scheme: scheme.into(),
                     custody_mode: custody_mode.into(),
                     rotation_state: RotationState::Active,
-                    token_generation: 1,
-                    fencing_token: 0,
+                    token_generation,
+                    fencing_token: existing.as_ref().map_or(0, |a| a.fencing_token),
                     allowed_upstreams,
                     granted_scopes,
                     metadata: BTreeMap::new(),
@@ -414,7 +425,7 @@ async fn run() -> Result<(), String> {
                     access_token_expires_at: parsed_expiry,
                     pending_rotation: None,
                     last_rotation_id: None,
-                    created_at: now,
+                    created_at: existing.as_ref().map_or(now, |a| a.created_at),
                     updated_at: now,
                 };
                 acct.validate(cli.allow_loopback_http)

@@ -329,6 +329,8 @@ impl AccountStore for D1HttpAccountStore {
             .map(|p| Value::String(p.rotation_id.clone()))
             .unwrap_or(Value::Null);
         let idem = format!("upsert-{}-{}", account.account_id, Uuid::new_v4());
+        // Preserve excluded.token_generation so AEAD AAD stays valid; only advance
+        // fencing_token monotonically inside SQL on conflict.
         self.execute_query(
             &account.account_id,
             "INSERT INTO accounts
@@ -337,11 +339,10 @@ impl AccountStore for D1HttpAccountStore {
              ON CONFLICT(account_id) DO UPDATE SET
                 payload_json = json_set(
                     excluded.payload_json,
-                    '$.token_generation', MAX(accounts.token_generation, excluded.token_generation) + 1,
-                    '$.fencing_token', accounts.fencing_token + 1
+                    '$.fencing_token', MAX(accounts.fencing_token, excluded.fencing_token) + 1
                 ),
-                token_generation = MAX(accounts.token_generation, excluded.token_generation) + 1,
-                fencing_token = accounts.fencing_token + 1,
+                token_generation = excluded.token_generation,
+                fencing_token = MAX(accounts.fencing_token, excluded.fencing_token) + 1,
                 rotation_state = excluded.rotation_state,
                 pending_rotation_id = excluded.pending_rotation_id,
                 last_rotation_id = excluded.last_rotation_id,

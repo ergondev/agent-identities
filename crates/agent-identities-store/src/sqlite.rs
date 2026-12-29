@@ -195,19 +195,21 @@ impl AccountStore for SqliteAccountStore {
     async fn upsert_account(&self, account: &ConnectedAccount) -> StoreResult<()> {
         let mut to_store = account.clone();
         self.with_immediate_tx(|tx| {
-            let existing: Option<(i64, i64)> = tx
+            let existing_fencing: Option<i64> = tx
                 .query_row(
-                    "SELECT token_generation, fencing_token FROM accounts WHERE account_id = ?1",
+                    "SELECT fencing_token FROM accounts WHERE account_id = ?1",
                     params![account.account_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.get(0),
                 )
                 .optional()
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
 
-            if let Some((existing_gen, existing_fencing)) = existing {
-                to_store.token_generation =
-                    (existing_gen as u64).max(account.token_generation).saturating_add(1);
-                to_store.fencing_token = (existing_fencing as u64).saturating_add(1);
+            // Preserve the caller's token_generation so AEAD AAD stays valid;
+            // only advance fencing_token monotonically on conflict.
+            if let Some(existing_fencing) = existing_fencing {
+                to_store.fencing_token = (existing_fencing as u64)
+                    .max(account.fencing_token)
+                    .saturating_add(1);
             }
 
             let json = serde_json::to_string(&to_store)
@@ -223,8 +225,8 @@ impl AccountStore for SqliteAccountStore {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(account_id) DO UPDATE SET
                     payload_json = excluded.payload_json,
-                    token_generation = MAX(accounts.token_generation, excluded.token_generation),
-                    fencing_token = MAX(accounts.fencing_token + 1, excluded.fencing_token),
+                    token_generation = excluded.token_generation,
+                    fencing_token = MAX(accounts.fencing_token, excluded.fencing_token) + 1,
                     rotation_state = excluded.rotation_state,
                     pending_rotation_id = excluded.pending_rotation_id,
                     last_rotation_id = excluded.last_rotation_id,
@@ -233,7 +235,7 @@ impl AccountStore for SqliteAccountStore {
                     to_store.account_id,
                     json,
                     to_store.token_generation as i64,
-                    to_store.fencing_token as i64,
+                    to_store.fencing_token.saturating_sub(1) as i64,
                     to_store.rotation_state.as_str(),
                     pending_id,
                     to_store.last_rotation_id.as_deref(),

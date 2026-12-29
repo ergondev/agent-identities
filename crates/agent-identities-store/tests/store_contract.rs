@@ -203,17 +203,30 @@ async fn run_contract_suite(store: &dyn AccountStore) {
     let mismatch_err = store.commit_rotation(&wrong_rot_replay).await.unwrap_err();
     assert!(matches!(mismatch_err, StoreError::Conflict { .. }));
 
-    // Upsert conflict must bump token_generation & fencing_token, never reset to 0 (Medium #3)
+    // Upsert conflict (simulating --force with envelopes encrypted at caller's token_generation)
+    // must preserve token_generation AAD, bump fencing_token, allow decrypt/rotate/keyring rotate,
+    // and reject stale update_envelopes_cas with the old fencing_token.
     let mut overwrite = sample_account(&keyring, "acct-contract");
-    overwrite.token_generation = 1;
+    overwrite.token_generation = 3;
     overwrite.fencing_token = 0;
+    overwrite.encrypted_access_token = Some(
+        keyring
+            .encrypt_str("acct-contract", "access_token", 3, "acc-3")
+            .unwrap(),
+    );
+    overwrite.encrypted_refresh_token = Some(
+        keyring
+            .encrypt_str("acct-contract", "refresh_token", 3, "ref-3")
+            .unwrap(),
+    );
+    overwrite.encrypted_client_secret = Some(
+        keyring
+            .encrypt_str("acct-contract", "client_secret", 3, "client-sec-3")
+            .unwrap(),
+    );
     store.upsert_account(&overwrite).await.unwrap();
     let after_upsert = store.get_account("acct-contract").await.unwrap().unwrap();
-    assert!(
-        after_upsert.token_generation > 2,
-        "expected token_generation > 2 after conflict upsert, got {}",
-        after_upsert.token_generation
-    );
+    assert_eq!(after_upsert.token_generation, 3);
     assert!(
         after_upsert.fencing_token > committed.fencing_token,
         "expected fencing_token > {} after conflict upsert, got {}",
@@ -221,12 +234,174 @@ async fn run_contract_suite(store: &dyn AccountStore) {
         after_upsert.fencing_token
     );
 
-    // CAS envelope update with stale generation must fail (H7)
+    // Every encrypted field must decrypt cleanly with the preserved token_generation AAD.
+    assert_eq!(
+        keyring
+            .decrypt_str(
+                "acct-contract",
+                "access_token",
+                after_upsert.token_generation,
+                after_upsert.encrypted_access_token.as_ref().unwrap()
+            )
+            .unwrap()
+            .as_str(),
+        "acc-3"
+    );
+    assert_eq!(
+        keyring
+            .decrypt_str(
+                "acct-contract",
+                "refresh_token",
+                after_upsert.token_generation,
+                after_upsert.encrypted_refresh_token.as_ref().unwrap()
+            )
+            .unwrap()
+            .as_str(),
+        "ref-3"
+    );
+    assert_eq!(
+        keyring
+            .decrypt_str(
+                "acct-contract",
+                "client_secret",
+                after_upsert.token_generation,
+                after_upsert.encrypted_client_secret.as_ref().unwrap()
+            )
+            .unwrap()
+            .as_str(),
+        "client-sec-3"
+    );
+
+    // Rotate gen 3 -> 4 cleanly after conflicting upsert.
+    let pending_3 = store
+        .begin_rotation(&BeginRotationRequest {
+            account_id: "acct-contract".to_string(),
+            expected_generation: 3,
+            rotation_id: "rot-3".to_string(),
+            idempotency_key: "idem-rot-3".to_string(),
+            started_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let rotated_4 = store
+        .commit_rotation(&CommitRotationRequest {
+            account_id: "acct-contract".to_string(),
+            expected_generation: 3,
+            new_generation: 4,
+            rotation_id: "rot-3".to_string(),
+            idempotency_key: "idem-rot-3".to_string(),
+            expected_fencing_token: pending_3.fencing_token,
+            encrypted_access_token: keyring
+                .encrypt_str("acct-contract", "access_token", 4, "acc-4")
+                .unwrap(),
+            encrypted_refresh_token: Some(
+                keyring
+                    .encrypt_str("acct-contract", "refresh_token", 4, "ref-4")
+                    .unwrap(),
+            ),
+            encrypted_client_secret: Some(
+                keyring
+                    .encrypt_str("acct-contract", "client_secret", 4, "client-sec-3")
+                    .unwrap(),
+            ),
+            encrypted_cookie_header: None,
+            encrypted_csrf_token: None,
+            access_token_expires_at: None,
+            completed_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rotated_4.token_generation, 4);
+
+    // Keyring rotate (k1 -> k2) must re-encrypt and decrypt every field cleanly.
+    let mut kr_with_k2 = keyring;
+    let k2_material = agent_identities_core::KeyMaterial::generate();
+    kr_with_k2.insert_key("k2", k2_material).unwrap();
+    kr_with_k2.set_active_kid("k2").unwrap();
+    let (new_acc, _) = kr_with_k2
+        .reencrypt(
+            "acct-contract",
+            "access_token",
+            4,
+            rotated_4.encrypted_access_token.as_ref().unwrap(),
+        )
+        .unwrap();
+    let (new_ref, _) = kr_with_k2
+        .reencrypt(
+            "acct-contract",
+            "refresh_token",
+            4,
+            rotated_4.encrypted_refresh_token.as_ref().unwrap(),
+        )
+        .unwrap();
+    let (new_sec, _) = kr_with_k2
+        .reencrypt(
+            "acct-contract",
+            "client_secret",
+            4,
+            rotated_4.encrypted_client_secret.as_ref().unwrap(),
+        )
+        .unwrap();
+    store
+        .update_envelopes_cas(&UpdateEnvelopesCasRequest {
+            account_id: "acct-contract".to_string(),
+            expected_generation: 4,
+            expected_fencing_token: rotated_4.fencing_token,
+            expected_rotation_state: RotationState::Active,
+            expected_pending_rotation_id: None,
+            encrypted_access_token: Some(new_acc),
+            encrypted_refresh_token: Some(new_ref),
+            encrypted_client_secret: Some(new_sec),
+            encrypted_cookie_header: None,
+            encrypted_csrf_token: None,
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let rekeyed = store.get_account("acct-contract").await.unwrap().unwrap();
+    assert_eq!(
+        kr_with_k2
+            .decrypt_str(
+                "acct-contract",
+                "access_token",
+                4,
+                rekeyed.encrypted_access_token.as_ref().unwrap()
+            )
+            .unwrap()
+            .as_str(),
+        "acc-4"
+    );
+    assert_eq!(
+        kr_with_k2
+            .decrypt_str(
+                "acct-contract",
+                "refresh_token",
+                4,
+                rekeyed.encrypted_refresh_token.as_ref().unwrap()
+            )
+            .unwrap()
+            .as_str(),
+        "ref-4"
+    );
+    assert_eq!(
+        kr_with_k2
+            .decrypt_str(
+                "acct-contract",
+                "client_secret",
+                4,
+                rekeyed.encrypted_client_secret.as_ref().unwrap()
+            )
+            .unwrap()
+            .as_str(),
+        "client-sec-3"
+    );
+
+    // CAS envelope update with stale generation OR stale fencing_token must fail (H7)
     let stale_rekey = store
         .update_envelopes_cas(&UpdateEnvelopesCasRequest {
             account_id: "acct-contract".to_string(),
-            expected_generation: 1,
-            expected_fencing_token: after_upsert.fencing_token,
+            expected_generation: 4,
+            expected_fencing_token: committed.fencing_token,
             expected_rotation_state: RotationState::Active,
             expected_pending_rotation_id: None,
             encrypted_access_token: None,
