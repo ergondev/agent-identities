@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -8,7 +8,8 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use chrono::Utc;
-use serde_json::{Value, json};
+use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
+use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
@@ -17,6 +18,27 @@ use agent_identities_core::{
     CustodyMode, EnvelopeKeyring, RotationState, StoreError, UpdateEnvelopesCasRequest,
 };
 use agent_identities_store::{D1HttpAccountStore, D1HttpConfig, SqliteAccountStore};
+
+const MOCK_D1_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS accounts (
+    account_id TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    token_generation INTEGER NOT NULL,
+    fencing_token INTEGER NOT NULL DEFAULT 0,
+    rotation_state TEXT NOT NULL,
+    pending_rotation_id TEXT,
+    last_rotation_id TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    event_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"#;
 
 fn sample_account(keyring: &EnvelopeKeyring, id: &str) -> ConnectedAccount {
     let now = Utc::now();
@@ -40,11 +62,16 @@ fn sample_account(keyring: &EnvelopeKeyring, id: &str) -> ConnectedAccount {
                 .encrypt_str(id, "refresh_token", 1, "ref-1")
                 .unwrap(),
         ),
-        encrypted_client_secret: None,
+        encrypted_client_secret: Some(
+            keyring
+                .encrypt_str(id, "client_secret", 1, "client-sec-1")
+                .unwrap(),
+        ),
         encrypted_cookie_header: None,
         encrypted_csrf_token: None,
-        access_token_expires_at: Some(now + chrono::Duration::hours(1)),
+        access_token_expires_at: Some(now + chrono::Duration::minutes(10)),
         pending_rotation: None,
+        last_rotation_id: None,
         created_at: now,
         updated_at: now,
     }
@@ -112,6 +139,13 @@ async fn run_contract_suite(store: &dyn AccountStore) {
                     .encrypt_str("acct-contract", "refresh_token", 2, "ref-2")
                     .unwrap(),
             ),
+            encrypted_client_secret: Some(
+                keyring
+                    .encrypt_str("acct-contract", "client_secret", 2, "client-sec-1")
+                    .unwrap(),
+            ),
+            encrypted_cookie_header: None,
+            encrypted_csrf_token: None,
             access_token_expires_at: None,
             completed_at: Utc::now(),
         })
@@ -119,7 +153,7 @@ async fn run_contract_suite(store: &dyn AccountStore) {
         .unwrap_err();
     assert!(matches!(wrong_fencing, StoreError::Conflict { .. }));
 
-    // Commit with matching fencing_token & rotation_id succeeds
+    // Commit with matching fencing_token & rotation_id succeeds and persists retained envelope
     let commit_req = CommitRotationRequest {
         account_id: "acct-contract".to_string(),
         expected_generation: 1,
@@ -135,23 +169,64 @@ async fn run_contract_suite(store: &dyn AccountStore) {
                 .encrypt_str("acct-contract", "refresh_token", 2, "ref-2")
                 .unwrap(),
         ),
+        encrypted_client_secret: Some(
+            keyring
+                .encrypt_str("acct-contract", "client_secret", 2, "client-sec-1")
+                .unwrap(),
+        ),
+        encrypted_cookie_header: None,
+        encrypted_csrf_token: None,
         access_token_expires_at: None,
         completed_at: Utc::now(),
     };
     let committed = store.commit_rotation(&commit_req).await.unwrap();
     assert_eq!(committed.token_generation, 2);
     assert_eq!(committed.rotation_state, RotationState::Active);
+    assert_eq!(committed.last_rotation_id.as_deref(), Some("rot-1"));
+    let dec_secret = keyring
+        .decrypt_str(
+            "acct-contract",
+            "client_secret",
+            2,
+            committed.encrypted_client_secret.as_ref().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(dec_secret.as_str(), "client-sec-1");
 
-    // Idempotent replay succeeds without error (H8/M9)
+    // Idempotent replay with matching rotation_id succeeds (H8/M9)
     let replayed = store.commit_rotation(&commit_req).await.unwrap();
     assert_eq!(replayed.token_generation, 2);
+
+    // Replay with mismatched rotation_id MUST conflict (Medium #3)
+    let mut wrong_rot_replay = commit_req.clone();
+    wrong_rot_replay.rotation_id = "rot-other".to_string();
+    let mismatch_err = store.commit_rotation(&wrong_rot_replay).await.unwrap_err();
+    assert!(matches!(mismatch_err, StoreError::Conflict { .. }));
+
+    // Upsert conflict must bump token_generation & fencing_token, never reset to 0 (Medium #3)
+    let mut overwrite = sample_account(&keyring, "acct-contract");
+    overwrite.token_generation = 1;
+    overwrite.fencing_token = 0;
+    store.upsert_account(&overwrite).await.unwrap();
+    let after_upsert = store.get_account("acct-contract").await.unwrap().unwrap();
+    assert!(
+        after_upsert.token_generation > 2,
+        "expected token_generation > 2 after conflict upsert, got {}",
+        after_upsert.token_generation
+    );
+    assert!(
+        after_upsert.fencing_token > committed.fencing_token,
+        "expected fencing_token > {} after conflict upsert, got {}",
+        committed.fencing_token,
+        after_upsert.fencing_token
+    );
 
     // CAS envelope update with stale generation must fail (H7)
     let stale_rekey = store
         .update_envelopes_cas(&UpdateEnvelopesCasRequest {
             account_id: "acct-contract".to_string(),
             expected_generation: 1,
-            expected_fencing_token: committed.fencing_token,
+            expected_fencing_token: after_upsert.fencing_token,
             expected_rotation_state: RotationState::Active,
             expected_pending_rotation_id: None,
             encrypted_access_token: None,
@@ -187,11 +262,44 @@ async fn run_contract_suite(store: &dyn AccountStore) {
     assert!(store.get_account("acct-contract").await.unwrap().is_none());
 }
 
+/// Real SQLite-backed mock D1 HTTP server that executes the exact SQL & CAS clauses
+/// emitted by `D1HttpAccountStore`.
 #[derive(Clone)]
 struct MockD1State {
-    sqlite: SqliteAccountStore,
+    conn: Arc<Mutex<Connection>>,
     seen_idempotency_keys: Arc<Mutex<Vec<String>>>,
-    force_in_doubt: Arc<AtomicBool>,
+    /// 0 = normal, 500 = return HTTP 500, 503 = return 503 in_doubt, 299 = return truncated 200 JSON.
+    fault_mode: Arc<AtomicU16>,
+}
+
+fn json_to_sql(v: &Value) -> SqlValue {
+    match v {
+        Value::Null => SqlValue::Null,
+        Value::Bool(b) => SqlValue::Integer(i64::from(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                SqlValue::Integer(i)
+            } else if let Some(u) = n.as_u64() {
+                SqlValue::Integer(u as i64)
+            } else {
+                SqlValue::Real(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => SqlValue::Text(s.clone()),
+        other => SqlValue::Text(other.to_string()),
+    }
+}
+
+fn sql_to_json(v: rusqlite::types::ValueRef<'_>) -> Value {
+    match v {
+        rusqlite::types::ValueRef::Null => Value::Null,
+        rusqlite::types::ValueRef::Integer(i) => json!(i),
+        rusqlite::types::ValueRef::Real(f) => json!(f),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            Value::String(String::from_utf8_lossy(bytes).to_string())
+        }
+        rusqlite::types::ValueRef::Blob(_) => Value::Null,
+    }
 }
 
 async fn mock_d1_query(
@@ -212,40 +320,65 @@ async fn mock_d1_query(
             .push(key.to_string());
     }
 
-    if is_write && state.force_in_doubt.load(Ordering::SeqCst) {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [("x-sql-outcome", "unknown")],
-            Json(json!({
-                "success": false,
-                "errors": [{ "message": "in_doubt: write outcome unknown" }]
-            })),
-        );
+    if is_write {
+        match state.fault_mode.load(Ordering::SeqCst) {
+            503 => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("x-sql-outcome", "unknown")],
+                    Json(json!({
+                        "success": false,
+                        "errors": [{ "message": "in_doubt: write outcome unknown" }]
+                    })),
+                )
+                    .into_response();
+            }
+            500 => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "success": false,
+                        "errors": [{ "message": "internal server error" }]
+                    })),
+                )
+                    .into_response();
+            }
+            299 => {
+                return (StatusCode::OK, "{\"success\":true,\"result\":[{\"res").into_response();
+            }
+            _ => {}
+        }
     }
 
-    let params = body
+    let sql_params: Vec<SqlValue> = body
         .get("params")
         .and_then(Value::as_array)
-        .cloned()
+        .map(|arr| arr.iter().map(json_to_sql).collect())
         .unwrap_or_default();
 
+    let conn = state.conn.lock().await;
     if upper.starts_with("SELECT") {
-        let accounts = if params.is_empty() {
-            state.sqlite.list_accounts().await.unwrap()
-        } else {
-            let id = params[0].as_str().unwrap_or("");
-            state
-                .sqlite
-                .get_account(id)
-                .await
-                .unwrap()
-                .into_iter()
-                .collect()
+        let mut stmt = match conn.prepare(sql) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "success": false, "errors": [{ "message": e.to_string() }] })),
+                )
+                    .into_response();
+            }
         };
-        let rows: Vec<Value> = accounts
-            .into_iter()
-            .map(|a| json!({ "payload_json": serde_json::to_string(&a).unwrap() }))
-            .collect();
+        let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let rows_iter = stmt
+            .query_map(params_from_iter(sql_params), |row| {
+                let mut map = Map::new();
+                for (idx, name) in col_names.iter().enumerate() {
+                    map.insert(name.clone(), sql_to_json(row.get_ref(idx)?));
+                }
+                Ok(Value::Object(map))
+            })
+            .unwrap();
+        let rows: Vec<Value> = rows_iter.map(Result::unwrap).collect();
         return (
             StatusCode::OK,
             [("x-sql-outcome", "committed")],
@@ -253,73 +386,35 @@ async fn mock_d1_query(
                 "success": true,
                 "result": [{ "results": rows, "meta": { "changes": 0 } }]
             })),
-        );
+        )
+            .into_response();
     }
 
-    if upper.starts_with("INSERT OR IGNORE INTO ACCOUNTS") {
-        let payload = params[1].as_str().unwrap();
-        let acct: ConnectedAccount = serde_json::from_str(payload).unwrap();
-        let changes = match state.sqlite.insert_account(&acct).await {
-            Ok(()) => 1,
-            Err(StoreError::AlreadyExists { .. }) => 0,
-            Err(e) => panic!("{e}"),
-        };
-        return (
+    match conn.execute(sql, params_from_iter(sql_params)) {
+        Ok(changes) => (
             StatusCode::OK,
             [("x-sql-outcome", "committed")],
             Json(json!({
                 "success": true,
                 "result": [{ "results": [], "meta": { "changes": changes } }]
             })),
-        );
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "errors": [{ "message": e.to_string() }] })),
+        )
+            .into_response(),
     }
-
-    if upper.starts_with("INSERT INTO ACCOUNTS") || upper.starts_with("UPDATE ACCOUNTS") {
-        let payload = if upper.starts_with("INSERT") {
-            params[1].as_str().unwrap()
-        } else {
-            params[0].as_str().unwrap()
-        };
-        let acct: ConnectedAccount = serde_json::from_str(payload).unwrap();
-        state.sqlite.upsert_account(&acct).await.unwrap();
-        return (
-            StatusCode::OK,
-            [("x-sql-outcome", "committed")],
-            Json(json!({
-                "success": true,
-                "result": [{ "results": [], "meta": { "changes": 1 } }]
-            })),
-        );
-    }
-
-    if upper.starts_with("DELETE FROM ACCOUNTS") {
-        let id = params[0].as_str().unwrap();
-        let deleted = state.sqlite.delete_account(id).await.unwrap();
-        return (
-            StatusCode::OK,
-            [("x-sql-outcome", "committed")],
-            Json(json!({
-                "success": true,
-                "result": [{ "results": [], "meta": { "changes": if deleted { 1 } else { 0 } } }]
-            })),
-        );
-    }
-
-    (
-        StatusCode::OK,
-        [("x-sql-outcome", "committed")],
-        Json(json!({
-            "success": true,
-            "result": [{ "results": [], "meta": { "changes": 1 } }]
-        })),
-    )
 }
 
 async fn start_mock_d1() -> (String, MockD1State) {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(MOCK_D1_SCHEMA).unwrap();
     let state = MockD1State {
-        sqlite: SqliteAccountStore::open_in_memory().unwrap(),
+        conn: Arc::new(Mutex::new(conn)),
         seen_idempotency_keys: Arc::new(Mutex::new(Vec::new())),
-        force_in_doubt: Arc::new(AtomicBool::new(false)),
+        fault_mode: Arc::new(AtomicU16::new(0)),
     };
     let app = Router::new()
         .route("/v1/databases/{db_id}/query", post(mock_d1_query))
@@ -363,16 +458,24 @@ async fn d1_http_store_passes_contract_suite_and_propagates_idempotency_and_in_d
     let acct = sample_account(&keyring, "acct-indoubt");
     store.insert_account(&acct).await.unwrap();
 
-    mock.force_in_doubt.store(true, Ordering::SeqCst);
-    let err = store
-        .begin_rotation(&BeginRotationRequest {
-            account_id: "acct-indoubt".to_string(),
-            expected_generation: 1,
-            rotation_id: "rot-indoubt".to_string(),
-            idempotency_key: "idem-indoubt".to_string(),
-            started_at: Utc::now(),
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(err, StoreError::InDoubt { .. }));
+    // 503 with x-sql-outcome: unknown -> InDoubt
+    // 500 on write -> InDoubt (Medium #5)
+    // Truncated 200 JSON on write -> InDoubt (Medium #5)
+    for mode in [503u16, 500u16, 299u16] {
+        mock.fault_mode.store(mode, Ordering::SeqCst);
+        let err = store
+            .begin_rotation(&BeginRotationRequest {
+                account_id: "acct-indoubt".to_string(),
+                expected_generation: 1,
+                rotation_id: format!("rot-indoubt-{mode}"),
+                idempotency_key: format!("idem-indoubt-{mode}"),
+                started_at: Utc::now(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::InDoubt { .. }),
+            "expected InDoubt for fault mode {mode}, got {err:?}"
+        );
+    }
 }

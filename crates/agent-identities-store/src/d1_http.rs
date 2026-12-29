@@ -169,7 +169,7 @@ impl D1HttpAccountStore {
 
         let is_write = idempotency_key.is_some();
         let resp = req.send().await.map_err(|e| {
-            if is_write && (e.is_timeout() || e.is_request() || e.is_body()) {
+            if is_write {
                 StoreError::InDoubt {
                     account_id: account_id_for_err.to_string(),
                     reason: format!("transport failure during write: {e}"),
@@ -187,15 +187,24 @@ impl D1HttpAccountStore {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("unknown"));
 
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = match resp.text().await {
+            Ok(text) => text,
+            Err(e) => {
+                if is_write {
+                    return Err(StoreError::InDoubt {
+                        account_id: account_id_for_err.to_string(),
+                        reason: format!("truncated response body during write: {e}"),
+                    });
+                }
+                return Err(StoreError::Backend(format!(
+                    "failed reading D1 response body: {e}"
+                )));
+            }
+        };
 
-        // M9: Map 502/503/504 write failures and configured outcome_header=unknown to InDoubt.
-        let is_indeterminate_status = matches!(
-            status,
-            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
-        );
+        // M9: Map ANY HTTP 5xx on writes and configured outcome_header=unknown to InDoubt.
         if outcome_unknown
-            || (is_write && is_indeterminate_status)
+            || (is_write && status.is_server_error())
             || (status == StatusCode::SERVICE_UNAVAILABLE && body_text.contains("in_doubt"))
         {
             return Err(StoreError::InDoubt {
@@ -210,8 +219,16 @@ impl D1HttpAccountStore {
             )));
         }
 
-        let envelope: D1QueryEnvelope = serde_json::from_str(&body_text)
-            .map_err(|e| StoreError::Serialization(format!("invalid D1 response JSON: {e}")))?;
+        let envelope: D1QueryEnvelope = serde_json::from_str(&body_text).map_err(|e| {
+            if is_write {
+                StoreError::InDoubt {
+                    account_id: account_id_for_err.to_string(),
+                    reason: format!("unparseable D1 write response JSON: {e}"),
+                }
+            } else {
+                StoreError::Serialization(format!("invalid D1 response JSON: {e}"))
+            }
+        })?;
         if !envelope.success {
             let msg = envelope
                 .errors
@@ -276,8 +293,8 @@ impl AccountStore for D1HttpAccountStore {
             .execute_query(
                 &account.account_id,
                 "INSERT OR IGNORE INTO accounts
-                 (account_id, payload_json, token_generation, fencing_token, rotation_state, pending_rotation_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (account_id, payload_json, token_generation, fencing_token, rotation_state, pending_rotation_id, last_rotation_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 vec![
                     Value::String(account.account_id.clone()),
                     Value::String(json),
@@ -285,6 +302,11 @@ impl AccountStore for D1HttpAccountStore {
                     Value::Number(account.fencing_token.into()),
                     Value::String(account.rotation_state.as_str().to_string()),
                     pending_id,
+                    account
+                        .last_rotation_id
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
                     Value::String(account.updated_at.to_rfc3339()),
                 ],
                 Some(&idem),
@@ -310,14 +332,19 @@ impl AccountStore for D1HttpAccountStore {
         self.execute_query(
             &account.account_id,
             "INSERT INTO accounts
-             (account_id, payload_json, token_generation, fencing_token, rotation_state, pending_rotation_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             (account_id, payload_json, token_generation, fencing_token, rotation_state, pending_rotation_id, last_rotation_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(account_id) DO UPDATE SET
-                payload_json = excluded.payload_json,
-                token_generation = excluded.token_generation,
-                fencing_token = excluded.fencing_token,
+                payload_json = json_set(
+                    excluded.payload_json,
+                    '$.token_generation', MAX(accounts.token_generation, excluded.token_generation) + 1,
+                    '$.fencing_token', accounts.fencing_token + 1
+                ),
+                token_generation = MAX(accounts.token_generation, excluded.token_generation) + 1,
+                fencing_token = accounts.fencing_token + 1,
                 rotation_state = excluded.rotation_state,
                 pending_rotation_id = excluded.pending_rotation_id,
+                last_rotation_id = excluded.last_rotation_id,
                 updated_at = excluded.updated_at",
             vec![
                 Value::String(account.account_id.clone()),
@@ -326,6 +353,11 @@ impl AccountStore for D1HttpAccountStore {
                 Value::Number(account.fencing_token.into()),
                 Value::String(account.rotation_state.as_str().to_string()),
                 pending_id,
+                account
+                    .last_rotation_id
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
                 Value::String(account.updated_at.to_rfc3339()),
             ],
             Some(&idem),
@@ -411,10 +443,11 @@ impl AccountStore for D1HttpAccountStore {
                     account_id: req.account_id.clone(),
                 })?;
 
-        // M9: Idempotent replay check via current generation + state when commit already succeeded.
+        // M9: Idempotent replay check verifies last_rotation_id so rotation A never claims success after rotation B won.
         if acct.token_generation == req.new_generation
             && acct.rotation_state == RotationState::Active
             && acct.fencing_token == req.expected_fencing_token
+            && acct.last_rotation_id.as_deref() == Some(req.rotation_id.as_str())
         {
             return Ok(acct);
         }
@@ -441,8 +474,12 @@ impl AccountStore for D1HttpAccountStore {
         acct.rotation_state = RotationState::Active;
         acct.encrypted_access_token = Some(req.encrypted_access_token.clone());
         acct.encrypted_refresh_token = req.encrypted_refresh_token.clone();
+        acct.encrypted_client_secret = req.encrypted_client_secret.clone();
+        acct.encrypted_cookie_header = req.encrypted_cookie_header.clone();
+        acct.encrypted_csrf_token = req.encrypted_csrf_token.clone();
         acct.access_token_expires_at = req.access_token_expires_at;
         acct.pending_rotation = None;
+        acct.last_rotation_id = Some(req.rotation_id.clone());
         acct.updated_at = req.completed_at;
 
         let new_json =
@@ -453,15 +490,16 @@ impl AccountStore for D1HttpAccountStore {
                 &req.account_id,
                 "UPDATE accounts
                  SET payload_json = ?1, token_generation = ?2, rotation_state = 'active',
-                     pending_rotation_id = NULL, updated_at = ?3
-                 WHERE account_id = ?4
-                   AND token_generation = ?5
+                     pending_rotation_id = NULL, last_rotation_id = ?3, updated_at = ?4
+                 WHERE account_id = ?5
+                   AND token_generation = ?6
                    AND rotation_state = 'pending_rotation'
-                   AND pending_rotation_id = ?6
-                   AND fencing_token = ?7",
+                   AND pending_rotation_id = ?7
+                   AND fencing_token = ?8",
                 vec![
                     Value::String(new_json),
                     Value::Number(acct.token_generation.into()),
+                    Value::String(req.rotation_id.clone()),
                     Value::String(acct.updated_at.to_rfc3339()),
                     Value::String(req.account_id.clone()),
                     Value::Number(req.expected_generation.into()),

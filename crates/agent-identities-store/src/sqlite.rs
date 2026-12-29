@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     fencing_token INTEGER NOT NULL DEFAULT 0,
     rotation_state TEXT NOT NULL,
     pending_rotation_id TEXT,
+    last_rotation_id TEXT,
     updated_at TEXT NOT NULL
 );
 
@@ -173,8 +174,8 @@ impl AccountStore for SqliteAccountStore {
             }
             tx.execute(
                 "INSERT INTO accounts
-                 (account_id, payload_json, token_generation, fencing_token, rotation_state, pending_rotation_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (account_id, payload_json, token_generation, fencing_token, rotation_state, pending_rotation_id, last_rotation_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     account.account_id,
                     json,
@@ -182,6 +183,7 @@ impl AccountStore for SqliteAccountStore {
                     account.fencing_token as i64,
                     account.rotation_state.as_str(),
                     pending_id,
+                    account.last_rotation_id.as_deref(),
                     account.updated_at.to_rfc3339(),
                 ],
             )
@@ -191,32 +193,51 @@ impl AccountStore for SqliteAccountStore {
     }
 
     async fn upsert_account(&self, account: &ConnectedAccount) -> StoreResult<()> {
-        let json =
-            serde_json::to_string(account).map_err(|e| StoreError::Serialization(e.to_string()))?;
-        let pending_id = account
-            .pending_rotation
-            .as_ref()
-            .map(|p| p.rotation_id.as_str());
+        let mut to_store = account.clone();
         self.with_immediate_tx(|tx| {
+            let existing: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT token_generation, fencing_token FROM accounts WHERE account_id = ?1",
+                    params![account.account_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+
+            if let Some((existing_gen, existing_fencing)) = existing {
+                to_store.token_generation =
+                    (existing_gen as u64).max(account.token_generation).saturating_add(1);
+                to_store.fencing_token = (existing_fencing as u64).saturating_add(1);
+            }
+
+            let json = serde_json::to_string(&to_store)
+                .map_err(|e| StoreError::Serialization(e.to_string()))?;
+            let pending_id = to_store
+                .pending_rotation
+                .as_ref()
+                .map(|p| p.rotation_id.as_str());
+
             tx.execute(
                 "INSERT INTO accounts
-                 (account_id, payload_json, token_generation, fencing_token, rotation_state, pending_rotation_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 (account_id, payload_json, token_generation, fencing_token, rotation_state, pending_rotation_id, last_rotation_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(account_id) DO UPDATE SET
                     payload_json = excluded.payload_json,
-                    token_generation = excluded.token_generation,
-                    fencing_token = excluded.fencing_token,
+                    token_generation = MAX(accounts.token_generation, excluded.token_generation),
+                    fencing_token = MAX(accounts.fencing_token + 1, excluded.fencing_token),
                     rotation_state = excluded.rotation_state,
                     pending_rotation_id = excluded.pending_rotation_id,
+                    last_rotation_id = excluded.last_rotation_id,
                     updated_at = excluded.updated_at",
                 params![
-                    account.account_id,
+                    to_store.account_id,
                     json,
-                    account.token_generation as i64,
-                    account.fencing_token as i64,
-                    account.rotation_state.as_str(),
+                    to_store.token_generation as i64,
+                    to_store.fencing_token as i64,
+                    to_store.rotation_state.as_str(),
                     pending_id,
-                    account.updated_at.to_rfc3339(),
+                    to_store.last_rotation_id.as_deref(),
+                    to_store.updated_at.to_rfc3339(),
                 ],
             )
             .map_err(|e| StoreError::Backend(format!("sqlite upsert_account failed: {e}")))?;
@@ -311,7 +332,15 @@ impl AccountStore for SqliteAccountStore {
                     StoreError::Backend(format!("sqlite idempotency lookup failed: {e}"))
                 })?;
 
-            if cached.is_some() {
+            if let Some((cached_rot_id, _cached_gen)) = cached {
+                if cached_rot_id != req.rotation_id {
+                    return Err(StoreError::Conflict {
+                        account_id: req.account_id.clone(),
+                        reason: format!(
+                            "idempotency key already used by rotation '{cached_rot_id}'"
+                        ),
+                    });
+                }
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT payload_json FROM accounts WHERE account_id = ?1",
@@ -325,6 +354,12 @@ impl AccountStore for SqliteAccountStore {
                 })?;
                 let acct: ConnectedAccount = serde_json::from_str(&json)
                     .map_err(|e| StoreError::Serialization(e.to_string()))?;
+                if acct.last_rotation_id.as_deref() != Some(req.rotation_id.as_str()) {
+                    return Err(StoreError::Conflict {
+                        account_id: req.account_id.clone(),
+                        reason: "account was superseded by a newer rotation".to_string(),
+                    });
+                }
                 return Ok(acct);
             }
 
@@ -362,8 +397,12 @@ impl AccountStore for SqliteAccountStore {
             acct.rotation_state = RotationState::Active;
             acct.encrypted_access_token = Some(req.encrypted_access_token.clone());
             acct.encrypted_refresh_token = req.encrypted_refresh_token.clone();
+            acct.encrypted_client_secret = req.encrypted_client_secret.clone();
+            acct.encrypted_cookie_header = req.encrypted_cookie_header.clone();
+            acct.encrypted_csrf_token = req.encrypted_csrf_token.clone();
             acct.access_token_expires_at = req.access_token_expires_at;
             acct.pending_rotation = None;
+            acct.last_rotation_id = Some(req.rotation_id.clone());
             acct.updated_at = req.completed_at;
 
             let new_json =
@@ -372,15 +411,16 @@ impl AccountStore for SqliteAccountStore {
                 .execute(
                     "UPDATE accounts
                      SET payload_json = ?1, token_generation = ?2, rotation_state = 'active',
-                         pending_rotation_id = NULL, updated_at = ?3
-                     WHERE account_id = ?4
-                       AND token_generation = ?5
+                         pending_rotation_id = NULL, last_rotation_id = ?3, updated_at = ?4
+                     WHERE account_id = ?5
+                       AND token_generation = ?6
                        AND rotation_state = 'pending_rotation'
-                       AND pending_rotation_id = ?6
-                       AND fencing_token = ?7",
+                       AND pending_rotation_id = ?7
+                       AND fencing_token = ?8",
                     params![
                         new_json,
                         acct.token_generation as i64,
+                        req.rotation_id,
                         acct.updated_at.to_rfc3339(),
                         req.account_id,
                         req.expected_generation as i64,
