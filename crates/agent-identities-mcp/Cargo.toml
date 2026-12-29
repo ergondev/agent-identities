@@ -1,0 +1,21 @@
+[package]
+name = "agent-identities-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "MCP stdio server exposing safe read-only account status, proxy endpoint, and custody-aware lease metadata tools for AI agents."
+
+[[bin]]
+name = "agent-identities-mcp"
+path = "src/main.rs"
+
+[dependencies]
+agent-identities-core.workspace = true
+agent-identities-store.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid.workspace = true
