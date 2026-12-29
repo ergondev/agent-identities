@@ -53,7 +53,13 @@ const STRIPPED_REQUEST_HEADERS: &[&str] = &[
     "x-auth-token",
     "x-goog-api-key",
     "x-forwarded-for",
+    "x-forwarded-host",
+    "x-real-ip",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-http-method-override",
     "forwarded",
+    "proxy-connection",
     "host",
     "content-length",
 ];
@@ -268,22 +274,30 @@ async fn healthz() -> impl IntoResponse {
     axum::Json(json!({ "status": "ok" }))
 }
 
-/// Validate `Host` header against `allowed_hosts` and authenticate caller bearer token (H1).
+/// Default loopback host allowlist used when `allowed_hosts` is empty.
+const DEFAULT_LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1", "[::1]"];
+
+/// Validate `Host` header against `allowed_hosts` (or loopback defaults if empty)
+/// and authenticate caller bearer token (H1).
 fn authorize_request(state: &ProxyState, headers: &HeaderMap) -> Result<(), ProxyError> {
-    if !state.config.allowed_hosts.is_empty() {
-        let host_raw = headers
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .ok_or(ProxyError::ForbiddenHost)?;
-        let hostname = extract_hostname(host_raw);
-        let host_ok = state
+    let host_raw = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ProxyError::ForbiddenHost)?;
+    let hostname = extract_hostname(host_raw);
+    let host_ok = if state.config.allowed_hosts.is_empty() {
+        DEFAULT_LOOPBACK_HOSTS
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(hostname))
+    } else {
+        state
             .config
             .allowed_hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(hostname));
-        if !host_ok {
-            return Err(ProxyError::ForbiddenHost);
-        }
+            .any(|allowed| allowed.eq_ignore_ascii_case(hostname))
+    };
+    if !host_ok {
+        return Err(ProxyError::ForbiddenHost);
     }
 
     let auth_header = headers
@@ -351,9 +365,17 @@ async fn issue_lease(
     State(state): State<ProxyState>,
     Path(account_id): Path<String>,
     headers: HeaderMap,
-    axum::Json(req): axum::Json<LeaseRequest>,
+    body: Body,
 ) -> Result<Response, ProxyError> {
+    // Authenticate caller & Host header BEFORE parsing JSON body so unauthenticated
+    // bad JSON returns 401/403 instead of 400.
     authorize_request(&state, &headers)?;
+    let body_bytes = to_bytes(body, 64 * 1024)
+        .await
+        .map_err(|_| ProxyError::PayloadTooLarge)?;
+    let req: LeaseRequest = serde_json::from_slice(&body_bytes)
+        .map_err(|_| ProxyError::BadRequest("invalid lease request JSON".to_string()))?;
+
     let acct = state
         .store
         .get_account(&account_id)
@@ -372,7 +394,8 @@ async fn issue_lease(
         });
     }
 
-    // H5: Require a known, future access_token_expires_at clamped to max_lease_ttl_secs.
+    // H5: Require a known, future access_token_expires_at whose actual remaining lifetime
+    // does not exceed max_lease_ttl_secs (never return a long-lived token with a short label).
     let now = Utc::now();
     let tok_exp = acct
         .access_token_expires_at
@@ -383,20 +406,26 @@ async fn issue_lease(
             state: "expired".to_string(),
         });
     }
+    let remaining_secs = (tok_exp - now).num_seconds();
+    if remaining_secs > state.config.max_lease_ttl_secs {
+        return Err(ProxyError::LeaseForbidden(account_id));
+    }
     let requested_ttl = req.ttl_seconds.unwrap_or(300).max(1);
     let effective_ttl = requested_ttl.min(state.config.max_lease_ttl_secs);
     let max_allowed_exp = now + chrono::Duration::seconds(effective_ttl);
     let expires_at = tok_exp.min(max_allowed_exp);
 
-    // H5: Return only stored/granted scopes (or intersection with caller-requested scopes).
+    // H5: Without upstream token downscoping, reject any caller scope set that does not
+    // exactly match the account's granted scopes.
     let granted_scopes: Vec<String> = if req.scopes.is_empty() {
         acct.granted_scopes.clone()
     } else {
-        let allowed: HashSet<&str> = acct.granted_scopes.iter().map(String::as_str).collect();
-        req.scopes
-            .into_iter()
-            .filter(|s| allowed.contains(s.as_str()))
-            .collect()
+        let requested_set: HashSet<&str> = req.scopes.iter().map(String::as_str).collect();
+        let granted_set: HashSet<&str> = acct.granted_scopes.iter().map(String::as_str).collect();
+        if requested_set != granted_set {
+            return Err(ProxyError::LeaseForbidden(account_id));
+        }
+        acct.granted_scopes.clone()
     };
 
     let env = acct
@@ -444,20 +473,36 @@ fn is_method_allowed(method: &Method) -> bool {
     )
 }
 
+/// Extract the raw path component (between authority and `?`/`#`) so query strings
+/// such as `?redirect=https%3A%2F%2F...` are not rejected. (H3)
+fn raw_path_component(target_raw: &str) -> &str {
+    let without_scheme = target_raw
+        .split_once("://")
+        .map_or(target_raw, |(_, rest)| rest);
+    let path_start = without_scheme
+        .find(['/', '?', '#'])
+        .map_or("", |idx| &without_scheme[idx..]);
+    path_start.split(['?', '#']).next().unwrap_or(path_start)
+}
+
 /// Reject ambiguous/traversal path tokens before allowlist matching (H3).
 fn validate_target_path(target_raw: &str, target: &Url) -> Result<(), ProxyError> {
-    let lower_raw = target_raw.to_ascii_lowercase();
-    if lower_raw.contains("%2f")
-        || lower_raw.contains("%5c")
-        || lower_raw.contains('\\')
-        || lower_raw.contains("%00")
-        || lower_raw.contains("%2e")
+    let raw_path = raw_path_component(target_raw).to_ascii_lowercase();
+    if raw_path.contains("%2f")
+        || raw_path.contains("%5c")
+        || raw_path.contains('\\')
+        || raw_path.contains("%00")
+        || raw_path.contains("%2e")
+        || raw_path.contains("%252e")
+        || raw_path.contains("%252f")
+        || raw_path.contains("%255c")
     {
         return Err(ProxyError::UpstreamNotAllowed);
     }
     let path = target.path();
     for seg in path.split('/') {
-        if seg == "." || seg == ".." {
+        let base_seg = seg.split(';').next().unwrap_or(seg);
+        if seg == "." || seg == ".." || base_seg == "." || base_seg == ".." {
             return Err(ProxyError::UpstreamNotAllowed);
         }
     }
@@ -563,7 +608,7 @@ async fn proxy_request(
         resp_headers.append(name.clone(), value.clone());
     }
 
-    // M11: Cap upstream response body size.
+    // M11: True streaming cap on upstream response body size (never buffer oversized bodies).
     if let Some(len) = upstream_resp.content_length()
         && len > state.config.max_response_bytes as u64
     {
@@ -571,17 +616,22 @@ async fn proxy_request(
             "upstream response exceeded maximum allowed size".to_string(),
         ));
     }
-    let resp_body = upstream_resp
-        .bytes()
+    let mut upstream_resp = upstream_resp;
+    let mut resp_buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = upstream_resp
+        .chunk()
         .await
-        .map_err(|_| ProxyError::Upstream("failed reading upstream response".to_string()))?;
-    if resp_body.len() > state.config.max_response_bytes {
-        return Err(ProxyError::Upstream(
-            "upstream response exceeded maximum allowed size".to_string(),
-        ));
+        .map_err(|_| ProxyError::Upstream("failed reading upstream response".to_string()))?
+    {
+        if resp_buf.len().saturating_add(chunk.len()) > state.config.max_response_bytes {
+            return Err(ProxyError::Upstream(
+                "upstream response exceeded maximum allowed size".to_string(),
+            ));
+        }
+        resp_buf.extend_from_slice(&chunk);
     }
 
-    let mut response = Response::new(Body::from(resp_body));
+    let mut response = Response::new(Body::from(resp_buf));
     *response.status_mut() = status;
     *response.headers_mut() = resp_headers;
     Ok(response)
@@ -785,6 +835,7 @@ mod tests {
             encrypted_csrf_token: None,
             access_token_expires_at: expires_at,
             pending_rotation: None,
+            last_rotation_id: None,
             created_at: now,
             updated_at: now,
         }
@@ -818,6 +869,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        // Unauthenticated malformed JSON on lease endpoint must return 401, not 400.
+        let bad_json_unauth = client
+            .post(format!("{proxy}/v1/accounts/acct-1/lease"))
+            .header("content-type", "application/json")
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_json_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Empty allowed_hosts still defaults to loopback instead of disabling the Host check.
+        let loopback_only = ProxyState::new(
+            Arc::new(SqliteAccountStore::open_in_memory().unwrap()),
+            Arc::new(EnvelopeKeyring::generate("k1").unwrap()),
+            ProxyConfig {
+                allow_loopback_http: true,
+                caller_tokens: vec![SecretString::new(TEST_CALLER_TOKEN).unwrap()],
+                allowed_hosts: Vec::new(),
+                ..ProxyConfig::default()
+            },
+        )
+        .unwrap();
+        let app = build_router(loopback_only);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let evil_host = client
+            .get(format!("http://{addr}/v1/accounts"))
+            .bearer_auth(TEST_CALLER_TOKEN)
+            .header("Host", "attacker.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_host.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -870,7 +958,7 @@ mod tests {
             .unwrap();
         assert_eq!(seg_bypass.status(), StatusCode::FORBIDDEN);
 
-        // Encoded slash `%2f` must be 403 (H3)
+        // Encoded slash `%2f` in path must be 403 (H3)
         let encoded_bypass = client
             .get(format!("{proxy}/v1/proxy/acct-1"))
             .bearer_auth(TEST_CALLER_TOKEN)
@@ -879,6 +967,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(encoded_bypass.status(), StatusCode::FORBIDDEN);
+
+        // Double-encoded dot/slash and path-param dot segments must be 403 (H3)
+        for bad_path in [
+            format!("{upstream}/api/%252e%252e/secret"),
+            format!("{upstream}/api/..;/secret"),
+            format!("{upstream}/api/.;/secret"),
+        ] {
+            let r = client
+                .get(format!("{proxy}/v1/proxy/acct-1"))
+                .bearer_auth(TEST_CALLER_TOKEN)
+                .header("X-Target-URL", bad_path)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Encoded slash in query string MUST be allowed (H3)
+        let qs_ok = client
+            .get(format!("{proxy}/v1/proxy/acct-1"))
+            .bearer_auth(TEST_CALLER_TOKEN)
+            .header(
+                "X-Target-URL",
+                format!("{upstream}/api/echo?redirect=https%3A%2F%2Fexample.com"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(qs_ok.status(), StatusCode::OK);
 
         // TRACE method must be 405 (H4)
         let trace = client
@@ -895,7 +1012,8 @@ mod tests {
     async fn lease_endpoint_enforces_custody_scheme_expiry_and_scopes() {
         let keyring = Arc::new(EnvelopeKeyring::generate("k1").unwrap());
         let store = Arc::new(SqliteAccountStore::open_in_memory().unwrap());
-        let future = Some(Utc::now() + chrono::Duration::hours(1));
+        let bounded_future = Some(Utc::now() + chrono::Duration::minutes(10));
+        let too_long_future = Some(Utc::now() + chrono::Duration::hours(24));
 
         store
             .upsert_account(&seed(
@@ -904,7 +1022,7 @@ mod tests {
                 AuthScheme::OAuth2Rotating,
                 CustodyMode::ProxyOnly,
                 "https://api.example.com".to_string(),
-                future,
+                bounded_future,
             ))
             .await
             .unwrap();
@@ -915,7 +1033,7 @@ mod tests {
                 AuthScheme::ApiKey,
                 CustodyMode::ShortLivedLease,
                 "https://api.example.com".to_string(),
-                future,
+                bounded_future,
             ))
             .await
             .unwrap();
@@ -933,11 +1051,22 @@ mod tests {
         store
             .upsert_account(&seed(
                 &keyring,
+                "acct-longlived",
+                AuthScheme::OAuth2Rotating,
+                CustodyMode::ShortLivedLease,
+                "https://api.example.com".to_string(),
+                too_long_future,
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_account(&seed(
+                &keyring,
                 "acct-lease",
                 AuthScheme::OAuth2Rotating,
                 CustodyMode::ShortLivedLease,
                 "https://api.example.com".to_string(),
-                future,
+                bounded_future,
             ))
             .await
             .unwrap();
@@ -945,7 +1074,7 @@ mod tests {
         let proxy = start_proxy(store, keyring).await;
         let client = reqwest::Client::new();
 
-        for denied_id in ["acct-po", "acct-apikey", "acct-noexp"] {
+        for denied_id in ["acct-po", "acct-apikey", "acct-noexp", "acct-longlived"] {
             let resp = client
                 .post(format!("{proxy}/v1/accounts/{denied_id}/lease"))
                 .bearer_auth(TEST_CALLER_TOKEN)
@@ -960,11 +1089,21 @@ mod tests {
             );
         }
 
-        // Caller requests ["read", "admin"]; only granted ["read"] is returned (H5).
-        let ok = client
+        // Caller requests mismatched scope set ["read", "admin"] -> 403 (Medium #2 / H5).
+        let scope_mismatch = client
             .post(format!("{proxy}/v1/accounts/acct-lease/lease"))
             .bearer_auth(TEST_CALLER_TOKEN)
             .json(&json!({ "ttl_seconds": 120, "scopes": ["read", "admin"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scope_mismatch.status(), StatusCode::FORBIDDEN);
+
+        // Exact scope match succeeds.
+        let ok = client
+            .post(format!("{proxy}/v1/accounts/acct-lease/lease"))
+            .bearer_auth(TEST_CALLER_TOKEN)
+            .json(&json!({ "ttl_seconds": 120, "scopes": ["read"] }))
             .send()
             .await
             .unwrap();
@@ -973,5 +1112,56 @@ mod tests {
         assert_eq!(body["access_token"], "real-proxy-token");
         assert_eq!(body["scopes"], json!(["read"]));
         assert!(body.get("refresh_token").is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_streams_and_aborts_oversized_response() {
+        let app = Router::new().route("/api/big", get(|| async { vec![b'x'; 2048] }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let upstream = format!("http://{addr}");
+
+        let keyring = Arc::new(EnvelopeKeyring::generate("k1").unwrap());
+        let store = Arc::new(SqliteAccountStore::open_in_memory().unwrap());
+        store
+            .upsert_account(&seed(
+                &keyring,
+                "acct-big",
+                AuthScheme::OAuth2Rotating,
+                CustodyMode::ProxyOnly,
+                format!("{upstream}/api"),
+                Some(Utc::now() + chrono::Duration::minutes(10)),
+            ))
+            .await
+            .unwrap();
+
+        let state = ProxyState::new(
+            store,
+            keyring,
+            ProxyConfig {
+                allow_loopback_http: true,
+                max_response_bytes: 512,
+                caller_tokens: vec![SecretString::new(TEST_CALLER_TOKEN).unwrap()],
+                ..ProxyConfig::default()
+            },
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let paddr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{paddr}/v1/proxy/acct-big"))
+            .bearer_auth(TEST_CALLER_TOKEN)
+            .header("X-Target-URL", format!("{upstream}/api/big"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
 }
