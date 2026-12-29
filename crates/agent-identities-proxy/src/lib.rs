@@ -54,10 +54,15 @@ const STRIPPED_REQUEST_HEADERS: &[&str] = &[
     "x-goog-api-key",
     "x-forwarded-for",
     "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
     "x-real-ip",
     "x-original-url",
     "x-rewrite-url",
+    "x-http-method",
     "x-http-method-override",
+    "x-method-override",
     "forwarded",
     "proxy-connection",
     "host",
@@ -473,36 +478,45 @@ fn is_method_allowed(method: &Method) -> bool {
     )
 }
 
-/// Extract the raw path component (between authority and `?`/`#`) so query strings
-/// such as `?redirect=https%3A%2F%2F...` are not rejected. (H3)
-fn raw_path_component(target_raw: &str) -> &str {
-    let without_scheme = target_raw
-        .split_once("://")
-        .map_or(target_raw, |(_, rest)| rest);
+/// Extract the raw path component strictly after a leading `http://` or `https://`
+/// scheme prefix and before `?` or `#`. Rejects single-slash URLs (`http:/HOST/...`)
+/// so a `://` inside the query/fragment can never hide the real path. (H3)
+fn raw_path_component(target_raw: &str) -> Result<&str, ProxyError> {
+    let without_scheme =
+        if target_raw.len() >= 8 && target_raw[..8].eq_ignore_ascii_case("https://") {
+            &target_raw[8..]
+        } else if target_raw.len() >= 7 && target_raw[..7].eq_ignore_ascii_case("http://") {
+            &target_raw[7..]
+        } else {
+            return Err(ProxyError::UpstreamNotAllowed);
+        };
     let path_start = without_scheme
         .find(['/', '?', '#'])
         .map_or("", |idx| &without_scheme[idx..]);
-    path_start.split(['?', '#']).next().unwrap_or(path_start)
+    Ok(path_start.split(['?', '#']).next().unwrap_or(path_start))
+}
+
+fn contains_forbidden_path_encoding(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains('\\')
+        || lower.contains("%00")
+        || lower.contains("%2e")
+        || lower.contains("%25")
+        || lower.contains(';')
+        || lower.contains("%3b")
 }
 
 /// Reject ambiguous/traversal path tokens before allowlist matching (H3).
 fn validate_target_path(target_raw: &str, target: &Url) -> Result<(), ProxyError> {
-    let raw_path = raw_path_component(target_raw).to_ascii_lowercase();
-    if raw_path.contains("%2f")
-        || raw_path.contains("%5c")
-        || raw_path.contains('\\')
-        || raw_path.contains("%00")
-        || raw_path.contains("%2e")
-        || raw_path.contains("%252e")
-        || raw_path.contains("%252f")
-        || raw_path.contains("%255c")
+    let raw_path = raw_path_component(target_raw)?;
+    if contains_forbidden_path_encoding(raw_path) || contains_forbidden_path_encoding(target.path())
     {
         return Err(ProxyError::UpstreamNotAllowed);
     }
-    let path = target.path();
-    for seg in path.split('/') {
-        let base_seg = seg.split(';').next().unwrap_or(seg);
-        if seg == "." || seg == ".." || base_seg == "." || base_seg == ".." {
+    for seg in raw_path.split('/').chain(target.path().split('/')) {
+        if seg == "." || seg == ".." {
             return Err(ProxyError::UpstreamNotAllowed);
         }
     }
@@ -531,6 +545,9 @@ async fn proxy_request(
             ProxyError::BadRequest("missing required X-Target-URL header".to_string())
         })?;
 
+    // Check raw scheme prefix and path before URL parsing so single-slash bypasses
+    // (e.g. `http:/host/...?u=://x`) are always rejected with 403.
+    let _ = raw_path_component(target_raw)?;
     let target_url =
         validate_endpoint_url("x-target-url", target_raw, state.config.allow_loopback_http)
             .map_err(|_| ProxyError::BadRequest("invalid X-Target-URL".to_string()))?;
@@ -968,11 +985,17 @@ mod tests {
             .unwrap();
         assert_eq!(encoded_bypass.status(), StatusCode::FORBIDDEN);
 
-        // Double-encoded dot/slash and path-param dot segments must be 403 (H3)
+        // Double-encoded dot/slash, path-param dot segments, and single-slash scheme bypasses must be 403 (H3)
+        let host_port = upstream.trim_start_matches("http://");
         for bad_path in [
             format!("{upstream}/api/%252e%252e/secret"),
+            format!("{upstream}/api/%25%32%65/secret"),
             format!("{upstream}/api/..;/secret"),
+            format!("{upstream}/api/..%3b/secret"),
             format!("{upstream}/api/.;/secret"),
+            format!("http:/{host_port}/api/..%2fsecret?u=://x"),
+            format!("http:/{host_port}/api/%252e%252e%252fsecret?u=://x"),
+            format!("http:/{host_port}/api/..%5csecret#://x"),
         ] {
             let r = client
                 .get(format!("{proxy}/v1/proxy/acct-1"))
