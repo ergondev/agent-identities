@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -143,7 +143,15 @@ async fn handle_tool_call(
                     acct.rotation_state
                 ));
             }
-            let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
+            let now = Utc::now();
+            if let Some(tok_exp) = acct.access_token_expires_at
+                && tok_exp <= now
+            {
+                return Err(format!(
+                    "lease_request refused: account '{id}' access token has expired"
+                ));
+            }
+            let expires_at = now + chrono::Duration::seconds(ttl);
             Ok(json!({
                 "lease_id": Uuid::new_v4().to_string(),
                 "account_id": acct.account_id,
@@ -175,27 +183,51 @@ async fn handle_tool_call(
     }
 }
 
-/// Read one bounded line from a buffered reader, rejecting oversized lines (M11).
+/// Read one bounded line using `fill_buf`/`consume` so oversized lines are discarded
+/// up to `\n` without unbounded allocation. (M11)
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
-    let n = reader
-        .take((max_bytes + 1) as u64)
-        .read_until(b'\n', &mut buf)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.len() > max_bytes {
-        // Drain remainder of oversized line so framing stays intact.
-        if !buf.ends_with(b"\n") {
-            let mut sink = Vec::new();
-            let _ = reader.read_until(b'\n', &mut sink);
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if oversized {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request line exceeds maximum size",
+                ));
+            }
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(buf));
         }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "request line exceeds maximum size",
-        ));
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk_len = nl_pos + 1;
+            if oversized || buf.len().saturating_add(chunk_len) > max_bytes {
+                reader.consume(chunk_len);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request line exceeds maximum size",
+                ));
+            }
+            buf.extend_from_slice(&available[..chunk_len]);
+            reader.consume(chunk_len);
+            return Ok(Some(buf));
+        }
+
+        let chunk_len = available.len();
+        if !oversized {
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(chunk_len);
     }
-    Ok(Some(buf))
 }
 
 #[tokio::main]
@@ -221,7 +253,7 @@ async fn main() {
         let line_bytes = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
             Ok(Some(b)) => b,
             Ok(None) => break,
-            Err(_) => {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 let err_resp = JsonRpcResponse {
                     jsonrpc: "2.0",
                     id: Value::Null,
@@ -231,6 +263,10 @@ async fn main() {
                 let _ = writeln!(stdout, "{}", serde_json::to_string(&err_resp).unwrap());
                 let _ = stdout.flush();
                 continue;
+            }
+            Err(e) => {
+                eprintln!("stdin read error: {e}");
+                break;
             }
         };
 
@@ -379,6 +415,7 @@ mod tests {
             encrypted_csrf_token: None,
             access_token_expires_at: None,
             pending_rotation: None,
+            last_rotation_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -404,12 +441,57 @@ mod tests {
 
     #[test]
     fn bounded_line_rejects_oversized_input() {
-        let big = format!("{}\n", "a".repeat(128));
+        let big = format!("{}\n{{\"ok\":true}}\n", "a".repeat(128));
         let mut cur = io::Cursor::new(big.as_bytes());
-        assert!(read_bounded_line(&mut cur, 64).is_err());
+        assert_eq!(
+            read_bounded_line(&mut cur, 64).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Subsequent line framing remains intact after discarding oversized line.
+        assert_eq!(
+            read_bounded_line(&mut cur, 64).unwrap().unwrap(),
+            b"{\"ok\":true}\n"
+        );
+    }
 
-        let small = b"{\"ok\":true}\n";
-        let mut cur2 = io::Cursor::new(&small[..]);
-        assert_eq!(read_bounded_line(&mut cur2, 64).unwrap().unwrap(), small);
+    #[tokio::test]
+    async fn mcp_lease_request_rejects_expired_account() {
+        let store = SqliteAccountStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let expired = ConnectedAccount {
+            account_id: "acct-exp".to_string(),
+            provider: "example".to_string(),
+            display_name: "Expired".to_string(),
+            scheme: AuthScheme::OAuth2Rotating,
+            custody_mode: CustodyMode::ShortLivedLease,
+            rotation_state: RotationState::Active,
+            token_generation: 1,
+            fencing_token: 0,
+            allowed_upstreams: vec!["https://api.example.com".to_string()],
+            granted_scopes: vec!["read".to_string()],
+            metadata: BTreeMap::new(),
+            token_endpoint: None,
+            client_id: None,
+            encrypted_access_token: None,
+            encrypted_refresh_token: None,
+            encrypted_client_secret: None,
+            encrypted_cookie_header: None,
+            encrypted_csrf_token: None,
+            access_token_expires_at: Some(now - chrono::Duration::minutes(5)),
+            pending_rotation: None,
+            last_rotation_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_account(&expired).await.unwrap();
+        let err = handle_tool_call(
+            &store,
+            "http://127.0.0.1:8787",
+            "lease_request",
+            &json!({ "account_id": "acct-exp" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("expired"));
     }
 }

@@ -99,7 +99,7 @@ enum Commands {
     },
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(clap::Args)]
 struct AccountAddArgs {
     #[arg(long)]
     account_id: String,
@@ -131,6 +131,32 @@ struct AccountAddArgs {
     force: bool,
 }
 
+impl fmt::Debug for AccountAddArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountAddArgs")
+            .field("account_id", &self.account_id)
+            .field("provider", &self.provider)
+            .field("display_name", &self.display_name)
+            .field("scheme", &self.scheme)
+            .field("custody_mode", &self.custody_mode)
+            .field("allowed_upstreams", &self.allowed_upstreams)
+            .field("granted_scopes", &self.granted_scopes)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("client_id", &self.client_id)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("access_token_expires_at", &self.access_token_expires_at)
+            .field("force", &self.force)
+            .finish()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum AccountCommands {
     /// List all connected accounts (non-secret summaries).
@@ -158,7 +184,7 @@ enum LeaseCommands {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 enum ProxyCommands {
     /// Serve the HTTP auth proxy and lease API.
     Serve {
@@ -175,7 +201,26 @@ enum ProxyCommands {
     },
 }
 
-#[derive(Debug, Subcommand)]
+impl fmt::Debug for ProxyCommands {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Serve {
+                bind,
+                max_lease_ttl_secs,
+                proxy_token,
+                allowed_hosts,
+            } => f
+                .debug_struct("Serve")
+                .field("bind", bind)
+                .field("max_lease_ttl_secs", max_lease_ttl_secs)
+                .field("proxy_token", &proxy_token.as_ref().map(|_| "[REDACTED]"))
+                .field("allowed_hosts", allowed_hosts)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Subcommand)]
 enum KeyringCommands {
     /// Re-encrypt all persisted envelopes from the active master key to `--new-key-id`.
     Rotate {
@@ -184,6 +229,18 @@ enum KeyringCommands {
         #[arg(long, env = "AGENT_IDENTITIES_NEW_MASTER_KEY", hide_env_values = true)]
         new_key: String,
     },
+}
+
+impl fmt::Debug for KeyringCommands {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rotate { new_key_id, .. } => f
+                .debug_struct("Rotate")
+                .field("new_key_id", new_key_id)
+                .field("new_key", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -356,6 +413,7 @@ async fn run() -> Result<(), String> {
                     encrypted_csrf_token: None,
                     access_token_expires_at: parsed_expiry,
                     pending_rotation: None,
+                    last_rotation_id: None,
                     created_at: now,
                     updated_at: now,
                 };
@@ -428,17 +486,27 @@ async fn run() -> Result<(), String> {
                 if tok_exp <= now {
                     return Err("account access token has expired".to_string());
                 }
-                let clamped_ttl = ttl_seconds.clamp(1, 900);
+                const MAX_LEASE_TTL_SECS: i64 = 900;
+                let remaining_secs = (tok_exp - now).num_seconds();
+                if remaining_secs > MAX_LEASE_TTL_SECS {
+                    return Err(format!(
+                        "account access token remaining lifetime ({remaining_secs}s) exceeds maximum lease TTL ({MAX_LEASE_TTL_SECS}s)"
+                    ));
+                }
+                let clamped_ttl = ttl_seconds.clamp(1, MAX_LEASE_TTL_SECS);
                 let expires_at = tok_exp.min(now + chrono::Duration::seconds(clamped_ttl));
                 let effective_scopes: Vec<String> = if scopes.is_empty() {
                     acct.granted_scopes.clone()
                 } else {
-                    let allowed: HashSet<&str> =
+                    let requested_set: HashSet<&str> = scopes.iter().map(String::as_str).collect();
+                    let granted_set: HashSet<&str> =
                         acct.granted_scopes.iter().map(String::as_str).collect();
-                    scopes
-                        .into_iter()
-                        .filter(|s| allowed.contains(s.as_str()))
-                        .collect()
+                    if requested_set != granted_set {
+                        return Err(format!(
+                            "requested scopes do not exactly match account '{account_id}' granted scopes"
+                        ));
+                    }
+                    acct.granted_scopes.clone()
                 };
 
                 let env = acct
@@ -571,6 +639,15 @@ async fn run() -> Result<(), String> {
                 kr.set_active_kid(&new_key_id).map_err(|e| e.to_string())?;
 
                 let accounts = store.list_accounts().await.map_err(|e| e.to_string())?;
+                if let Some(pending) = accounts
+                    .iter()
+                    .find(|a| a.rotation_state == RotationState::PendingRotation)
+                {
+                    return Err(format!(
+                        "cannot rotate keyring while account '{}' is in pending_rotation state",
+                        pending.account_id
+                    ));
+                }
                 let mut rotated_envelopes = 0usize;
                 for acct in accounts {
                     let mut changed = false;
