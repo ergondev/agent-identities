@@ -31,6 +31,9 @@ pub struct CommitRotationRequest {
     pub expected_fencing_token: u64,
     pub encrypted_access_token: EncryptedEnvelope,
     pub encrypted_refresh_token: Option<EncryptedEnvelope>,
+    pub encrypted_client_secret: Option<EncryptedEnvelope>,
+    pub encrypted_cookie_header: Option<EncryptedEnvelope>,
+    pub encrypted_csrf_token: Option<EncryptedEnvelope>,
     pub access_token_expires_at: Option<DateTime<Utc>>,
     pub completed_at: DateTime<Utc>,
 }

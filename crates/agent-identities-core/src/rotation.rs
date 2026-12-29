@@ -130,8 +130,18 @@ impl RotationCoordinator {
                     scheme: account.scheme.as_key(),
                 })?;
 
-        // M1: Decrypt current refresh token and client secret BEFORE calling begin_rotation
-        // so a missing/wrong master key never strands the account in PendingRotation.
+        // M2: Pre-flight plugin readiness check BEFORE mutating store state.
+        if let Err(reason) = plugin.can_refresh(&account) {
+            return Err(RotationError::NotConfigured {
+                account_id: account.account_id,
+                scheme: account.scheme.as_key(),
+                reason,
+            });
+        }
+
+        // M1 + High #1: Decrypt all retained secret envelopes BEFORE calling begin_rotation
+        // so a missing/wrong master key never strands the account and retained envelopes can
+        // be re-encrypted under the incremented token_generation AAD on commit.
         let current_refresh_token = self.decrypt_optional_secret(
             &account,
             "refresh_token",
@@ -141,6 +151,16 @@ impl RotationCoordinator {
             &account,
             "client_secret",
             account.encrypted_client_secret.as_ref(),
+        )?;
+        let cookie_header = self.decrypt_optional_secret(
+            &account,
+            "cookie_header",
+            account.encrypted_cookie_header.as_ref(),
+        )?;
+        let csrf_token = self.decrypt_optional_secret(
+            &account,
+            "csrf_token",
+            account.encrypted_csrf_token.as_ref(),
         )?;
 
         let prev_generation = account.token_generation;
@@ -298,6 +318,35 @@ impl RotationCoordinator {
             },
         };
 
+        // High #1: Re-encrypt every retained envelope under the new generation AAD.
+        let encrypted_client_secret = match client_secret {
+            Some(ref s) => Some(self.keyring.encrypt_str(
+                account_id,
+                "client_secret",
+                new_generation,
+                s.expose_secret(),
+            )?),
+            None => None,
+        };
+        let encrypted_cookie_header = match cookie_header {
+            Some(ref s) => Some(self.keyring.encrypt_str(
+                account_id,
+                "cookie_header",
+                new_generation,
+                s.expose_secret(),
+            )?),
+            None => None,
+        };
+        let encrypted_csrf_token = match csrf_token {
+            Some(ref s) => Some(self.keyring.encrypt_str(
+                account_id,
+                "csrf_token",
+                new_generation,
+                s.expose_secret(),
+            )?),
+            None => None,
+        };
+
         // Step 3: Durably commit new envelopes + generation + Active state with full fencing CAS.
         let commit_req = CommitRotationRequest {
             account_id: account_id.to_string(),
@@ -308,6 +357,9 @@ impl RotationCoordinator {
             expected_fencing_token: fencing_token,
             encrypted_access_token,
             encrypted_refresh_token,
+            encrypted_client_secret,
+            encrypted_cookie_header,
+            encrypted_csrf_token,
             access_token_expires_at: outcome.expires_at,
             completed_at: Utc::now(),
         };
@@ -498,9 +550,13 @@ mod tests {
                 });
             }
             acct.token_generation = req.new_generation;
+            acct.last_rotation_id = Some(req.rotation_id.clone());
             acct.rotation_state = RotationState::Active;
             acct.encrypted_access_token = Some(req.encrypted_access_token.clone());
             acct.encrypted_refresh_token = req.encrypted_refresh_token.clone();
+            acct.encrypted_client_secret = req.encrypted_client_secret.clone();
+            acct.encrypted_cookie_header = req.encrypted_cookie_header.clone();
+            acct.encrypted_csrf_token = req.encrypted_csrf_token.clone();
             acct.access_token_expires_at = req.access_token_expires_at;
             acct.pending_rotation = None;
             acct.updated_at = req.completed_at;
@@ -610,6 +666,7 @@ mod tests {
             rotation_state: RotationState::Active,
             token_generation: 1,
             fencing_token: 0,
+            last_rotation_id: None,
             allowed_upstreams: vec!["https://api.example.com".to_string()],
             granted_scopes: vec!["read".to_string()],
             metadata: BTreeMap::new(),
@@ -767,5 +824,105 @@ mod tests {
         assert!(matches!(err, RotationError::RecoveryNeeded { .. }));
         let acct = store.get_account("acct-1").await.unwrap().unwrap();
         assert_eq!(acct.rotation_state, RotationState::RecoveryNeeded);
+    }
+
+    #[tokio::test]
+    async fn stub_plugin_fails_before_begin_rotation_with_not_configured() {
+        let keyring = Arc::new(EnvelopeKeyring::generate("k1").unwrap());
+        let store = Arc::new(InMemoryStore::new(seed_account(
+            &keyring,
+            AuthScheme::OAuth2Rotating,
+        )));
+        let plugins = Arc::new(PluginRegistry::with_defaults());
+        let coord = RotationCoordinator::new(store.clone(), keyring, plugins);
+
+        let err = coord.rotate("acct-1", Some(1)).await.unwrap_err();
+        assert!(matches!(err, RotationError::NotConfigured { .. }));
+        let acct = store.get_account("acct-1").await.unwrap().unwrap();
+        assert_eq!(acct.rotation_state, RotationState::Active);
+        assert_eq!(acct.fencing_token, 0);
+    }
+
+    #[tokio::test]
+    async fn retained_envelopes_reencrypt_across_multiple_rotations_and_keyring_rotate() {
+        let k1 = crate::envelope::KeyMaterial::generate();
+        let mut kr = EnvelopeKeyring::new("k1", k1.clone()).unwrap();
+        let mut acct = seed_account(&kr, AuthScheme::OAuth2Rotating);
+        acct.encrypted_client_secret = Some(
+            kr.encrypt_str("acct-1", "client_secret", 1, "cs-secret")
+                .unwrap(),
+        );
+        acct.encrypted_cookie_header = Some(
+            kr.encrypt_str("acct-1", "cookie_header", 1, "sid=abc")
+                .unwrap(),
+        );
+        acct.encrypted_csrf_token = Some(
+            kr.encrypt_str("acct-1", "csrf_token", 1, "csrf-xyz")
+                .unwrap(),
+        );
+
+        let keyring = Arc::new(EnvelopeKeyring::new("k1", k1).unwrap());
+        let store = Arc::new(InMemoryStore::new(acct));
+        let mut plugins = PluginRegistry::new();
+        plugins.register(Arc::new(CountingOAuthPlugin {
+            calls: AtomicU64::new(0),
+            delay: Duration::ZERO,
+        }));
+        let coord = RotationCoordinator::new(store.clone(), keyring, Arc::new(plugins));
+
+        // Rotate gen 1 -> 2 -> 3
+        let r1 = coord.rotate("acct-1", Some(1)).await.unwrap();
+        assert_eq!(r1.new_generation, 2);
+        let r2 = coord.rotate("acct-1", Some(2)).await.unwrap();
+        assert_eq!(r2.new_generation, 3);
+
+        let after = store.get_account("acct-1").await.unwrap().unwrap();
+        assert_eq!(after.token_generation, 3);
+        assert_eq!(
+            after.last_rotation_id.as_deref(),
+            Some(r2.rotation_id.as_str())
+        );
+
+        // Re-encrypt every retained envelope under a new key id k2
+        kr.insert_key("k2", crate::envelope::KeyMaterial::generate())
+            .unwrap();
+        kr.set_active_kid("k2").unwrap();
+        let (re_cs, changed_cs) = kr
+            .reencrypt(
+                "acct-1",
+                "client_secret",
+                3,
+                after.encrypted_client_secret.as_ref().unwrap(),
+            )
+            .unwrap();
+        assert!(changed_cs);
+        assert_eq!(
+            kr.decrypt_str("acct-1", "client_secret", 3, &re_cs)
+                .unwrap()
+                .as_str(),
+            "cs-secret"
+        );
+        assert_eq!(
+            kr.decrypt_str(
+                "acct-1",
+                "cookie_header",
+                3,
+                after.encrypted_cookie_header.as_ref().unwrap(),
+            )
+            .unwrap()
+            .as_str(),
+            "sid=abc"
+        );
+        assert_eq!(
+            kr.decrypt_str(
+                "acct-1",
+                "csrf_token",
+                3,
+                after.encrypted_csrf_token.as_ref().unwrap(),
+            )
+            .unwrap()
+            .as_str(),
+            "csrf-xyz"
+        );
     }
 }

@@ -45,6 +45,14 @@ pub trait AuthPlugin: Send + Sync {
     /// Scheme handled by this plugin.
     fn scheme(&self) -> AuthScheme;
 
+    /// Pre-flight check invoked BEFORE entering `PendingRotation`.
+    ///
+    /// Stub or unconfigured plugins return `Err(reason)` so callers fail fast
+    /// without mutating store state.
+    fn can_refresh(&self, _account: &ConnectedAccount) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Perform an access-token refresh or credential renewal against the upstream provider.
     async fn refresh(
         &self,
@@ -100,6 +108,10 @@ impl AuthPlugin for OAuth2RotatingPlugin {
         AuthScheme::OAuth2Rotating
     }
 
+    fn can_refresh(&self, _account: &ConnectedAccount) -> Result<(), String> {
+        Err("OAuth2RotatingPlugin requires a configured upstream HTTP adapter".to_string())
+    }
+
     async fn refresh(
         &self,
         _request: RefreshRequest<'_>,
@@ -117,6 +129,10 @@ pub struct ApiKeyPlugin;
 impl AuthPlugin for ApiKeyPlugin {
     fn scheme(&self) -> AuthScheme {
         AuthScheme::ApiKey
+    }
+
+    fn can_refresh(&self, _account: &ConnectedAccount) -> Result<(), String> {
+        Err("api_key accounts do not support refresh rotation".to_string())
     }
 
     async fn refresh(
@@ -138,6 +154,10 @@ impl AuthPlugin for CookieCsrfPlugin {
         AuthScheme::CookieCsrf
     }
 
+    fn can_refresh(&self, _account: &ConnectedAccount) -> Result<(), String> {
+        Err("cookie_csrf session renewal requires an external interactive refresh flow".to_string())
+    }
+
     async fn refresh(
         &self,
         _request: RefreshRequest<'_>,
@@ -155,6 +175,13 @@ pub struct FederatedOidcPlugin;
 impl AuthPlugin for FederatedOidcPlugin {
     fn scheme(&self) -> AuthScheme {
         AuthScheme::OidcFederated
+    }
+
+    fn can_refresh(&self, _account: &ConnectedAccount) -> Result<(), String> {
+        Err(
+            "oidc_federated assertion exchange requires a configured federation adapter"
+                .to_string(),
+        )
     }
 
     async fn refresh(
@@ -175,6 +202,10 @@ pub struct BrokerCredentialsPlugin;
 impl AuthPlugin for BrokerCredentialsPlugin {
     fn scheme(&self) -> AuthScheme {
         AuthScheme::BrokerCredentials
+    }
+
+    fn can_refresh(&self, _account: &ConnectedAccount) -> Result<(), String> {
+        Err("broker_credentials renewal requires a configured agent-broker client".to_string())
     }
 
     async fn refresh(

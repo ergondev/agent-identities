@@ -65,6 +65,13 @@ pub enum RotationError {
     #[error("account '{account_id}' scheme '{scheme}' is not rotatable")]
     NotRotatable { account_id: String, scheme: String },
 
+    #[error("auth plugin for account '{account_id}' scheme '{scheme}' is not configured: {reason}")]
+    NotConfigured {
+        account_id: String,
+        scheme: String,
+        reason: String,
+    },
+
     #[error("account '{account_id}' is in state '{state}' and cannot be rotated automatically")]
     InvalidState { account_id: String, state: String },
 

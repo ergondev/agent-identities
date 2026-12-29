@@ -162,6 +162,8 @@ pub struct ConnectedAccount {
     pub token_generation: u64,
     #[serde(default)]
     pub fencing_token: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rotation_id: Option<String>,
     pub allowed_upstreams: Vec<String>,
     #[serde(default)]
     pub granted_scopes: Vec<String>,
