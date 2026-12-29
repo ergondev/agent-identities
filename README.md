@@ -23,7 +23,7 @@ Agent Workload
 - `crates/agent-identities-core`: AEAD envelope encryption (`XChaCha20-Poly1305` with versioned `kid` keyring and `(account_id, field, generation)` AAD separation), domain model, strict validation, duplicate-key JSON rejection, pluggable `AuthPlugin` trait with reference plugins, `AccountStore` contract, and write-ahead `RotationCoordinator`.
 - `crates/agent-identities-store`: Durable `AccountStore` backends:
   - `SqliteAccountStore` (embedded `rusqlite` bundled, WAL mode, `foreign_keys = ON`, `synchronous = FULL`).
-  - `D1HttpAccountStore` (vendor-neutral D1-compatible HTTP SQL API with `Idempotency-Key` headers and explicit `503 in_doubt` / `x-hoard-outcome: unknown` handling returning `StoreError::InDoubt`).
+  - `D1HttpAccountStore` (vendor-neutral D1-compatible HTTP SQL API with `Idempotency-Key` headers, redirects disabled, and explicit `502`/`503`/`504` / configurable `x-sql-outcome: unknown` handling returning `StoreError::InDoubt`).
 - `crates/agent-identities-proxy`: `axum`-based reverse proxy and short-lived access lease API with per-account `allowed_upstreams` allowlists, hop-by-hop and spoofed auth header stripping, CRLF rejection, body size limits, and `custody_mode` enforcement.
 - `crates/agent-identities-cli`: `agent-identities` binary for `account list|get|add|revoke`, `lease issue` (redacted by default), `rotate`, `proxy serve`, and `keyring rotate`.
 - `crates/agent-identities-mcp`: `agent-identities-mcp` stdio JSON-RPC server exposing `account_list`, `account_status`, `lease_request` (respecting `custody_mode`, redacted), and `proxy_endpoint`.
@@ -58,7 +58,8 @@ cargo run -p agent-identities-cli -- account add \
 # List accounts
 cargo run -p agent-identities-cli -- account list
 
-# Start the auth proxy
+# Start the auth proxy (requires caller bearer token)
+export AGENT_IDENTITIES_PROXY_TOKEN="$(openssl rand -base64 32)"
 cargo run -p agent-identities-cli -- proxy serve --bind 127.0.0.1:8787
 ```
 

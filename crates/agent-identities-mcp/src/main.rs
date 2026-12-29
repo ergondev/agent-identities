@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -11,6 +11,9 @@ use agent_identities_core::{
     AccountStore, ConnectedAccount, CustodyMode, RotationState, parse_json_no_duplicate_keys,
 };
 use agent_identities_store::SqliteAccountStore;
+
+/// Maximum stdio JSON-RPC line size accepted by the MCP server (1 MiB). (M11)
+const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -58,7 +61,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "lease_request",
-                "description": "Request metadata for a short-lived access lease. Refused for proxy_only accounts. Never returns refresh tokens or raw secrets.",
+                "description": "Request metadata for a short-lived access lease. Refused for proxy_only accounts and static schemes. Never returns refresh tokens or raw secrets.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -127,9 +130,11 @@ async fn handle_tool_call(
                 .await
                 .map_err(|_| "store error".to_string())?
                 .ok_or_else(|| format!("account '{id}' not found"))?;
-            if acct.custody_mode != CustodyMode::ShortLivedLease {
+            if acct.custody_mode != CustodyMode::ShortLivedLease
+                || acct.scheme.is_static_lease_forbidden()
+            {
                 return Err(format!(
-                    "lease_request refused: account '{id}' uses proxy_only custody"
+                    "lease_request refused: account '{id}' does not allow lease custody"
                 ));
             }
             if acct.rotation_state != RotationState::Active {
@@ -170,6 +175,29 @@ async fn handle_tool_call(
     }
 }
 
+/// Read one bounded line from a buffered reader, rejecting oversized lines (M11).
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        // Drain remainder of oversized line so framing stays intact.
+        if !buf.ends_with(b"\n") {
+            let mut sink = Vec::new();
+            let _ = reader.read_until(b'\n', &mut sink);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request line exceeds maximum size",
+        ));
+    }
+    Ok(Some(buf))
+}
+
 #[tokio::main]
 async fn main() {
     let db_path =
@@ -186,12 +214,39 @@ async fn main() {
     };
 
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            break;
+    loop {
+        let line_bytes = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(_) => {
+                let err_resp = JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: Value::Null,
+                    result: None,
+                    error: Some(json!({ "code": -32600, "message": "request line too large" })),
+                };
+                let _ = writeln!(stdout, "{}", serde_json::to_string(&err_resp).unwrap());
+                let _ = stdout.flush();
+                continue;
+            }
         };
+
+        // M11: Handle invalid UTF-8 gracefully instead of terminating the server.
+        let Ok(line) = std::str::from_utf8(&line_bytes) else {
+            let err_resp = JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: Value::Null,
+                result: None,
+                error: Some(json!({ "code": -32700, "message": "invalid UTF-8 in request" })),
+            };
+            let _ = writeln!(stdout, "{}", serde_json::to_string(&err_resp).unwrap());
+            let _ = stdout.flush();
+            continue;
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -213,7 +268,6 @@ async fn main() {
         };
 
         let Some(id) = req.id else {
-            // Notification; no response required.
             continue;
         };
 
@@ -304,7 +358,9 @@ mod tests {
             custody_mode: CustodyMode::ProxyOnly,
             rotation_state: RotationState::Active,
             token_generation: 1,
+            fencing_token: 0,
             allowed_upstreams: vec!["https://api.example.com".to_string()],
+            granted_scopes: vec!["read".to_string()],
             metadata: BTreeMap::new(),
             token_endpoint: None,
             client_id: None,
@@ -336,7 +392,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("proxy_only"));
+        assert!(err.contains("refused"));
 
         let list = handle_tool_call(&store, "http://127.0.0.1:8787", "account_list", &json!({}))
             .await
@@ -344,5 +400,16 @@ mod tests {
         let dumped = list.to_string();
         assert!(!dumped.contains("secret-tok"));
         assert!(!dumped.contains("secret-ref"));
+    }
+
+    #[test]
+    fn bounded_line_rejects_oversized_input() {
+        let big = format!("{}\n", "a".repeat(128));
+        let mut cur = io::Cursor::new(big.as_bytes());
+        assert!(read_bounded_line(&mut cur, 64).is_err());
+
+        let small = b"{\"ok\":true}\n";
+        let mut cur2 = io::Cursor::new(&small[..]);
+        assert_eq!(read_bounded_line(&mut cur2, 64).unwrap().unwrap(), small);
     }
 }

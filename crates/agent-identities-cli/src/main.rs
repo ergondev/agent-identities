@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -11,11 +14,12 @@ use uuid::Uuid;
 use agent_identities_core::{
     AccessLease, AccountStore, AuthScheme, ConnectedAccount, CustodyMode, EnvelopeKeyring,
     KeyMaterial, PluginRegistry, RotationCoordinator, RotationState, SecretString,
+    UpdateEnvelopesCasRequest,
 };
 use agent_identities_proxy::{ProxyConfig, ProxyState, build_router};
 use agent_identities_store::SqliteAccountStore;
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "agent-identities",
     version,
@@ -34,9 +38,13 @@ struct Cli {
     #[arg(long, env = "AGENT_IDENTITIES_KEY_ID", default_value = "k1")]
     key_id: String,
 
-    /// Base64-encoded 32-byte master key (ephemeral key generated only if omitted for local inspection).
-    #[arg(long, env = "AGENT_IDENTITIES_MASTER_KEY")]
+    /// Base64-encoded 32-byte master key. Required for mutating and serving commands.
+    #[arg(long, env = "AGENT_IDENTITIES_MASTER_KEY", hide_env_values = true)]
     master_key: Option<String>,
+
+    /// Path to a file containing the base64-encoded 32-byte master key.
+    #[arg(long)]
+    master_key_file: Option<PathBuf>,
 
     /// Allow loopback http:// URLs for local development.
     #[arg(long, default_value_t = false)]
@@ -44,6 +52,22 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+// L1: Redacted Debug preventing master key leakage.
+impl fmt::Debug for Cli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cli")
+            .field("db", &self.db)
+            .field("key_id", &self.key_id)
+            .field(
+                "master_key",
+                &self.master_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("master_key_file", &self.master_key_file)
+            .field("allow_loopback_http", &self.allow_loopback_http)
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -75,36 +99,47 @@ enum Commands {
     },
 }
 
+#[derive(Debug, clap::Args)]
+struct AccountAddArgs {
+    #[arg(long)]
+    account_id: String,
+    #[arg(long)]
+    provider: String,
+    #[arg(long)]
+    display_name: String,
+    #[arg(long, value_enum, default_value_t = SchemeArg::Oauth2Rotating)]
+    scheme: SchemeArg,
+    #[arg(long, value_enum, default_value_t = CustodyArg::ProxyOnly)]
+    custody_mode: CustodyArg,
+    #[arg(long = "upstream")]
+    allowed_upstreams: Vec<String>,
+    #[arg(long = "scope")]
+    granted_scopes: Vec<String>,
+    #[arg(long)]
+    token_endpoint: Option<String>,
+    #[arg(long)]
+    client_id: Option<String>,
+    #[arg(long, env = "AGENT_IDENTITIES_ACCESS_TOKEN", hide_env_values = true)]
+    access_token: Option<String>,
+    #[arg(long, env = "AGENT_IDENTITIES_REFRESH_TOKEN", hide_env_values = true)]
+    refresh_token: Option<String>,
+    /// RFC 3339 expiry timestamp for the initial access token.
+    #[arg(long)]
+    access_token_expires_at: Option<String>,
+    /// Explicitly allow overwriting an existing account.
+    #[arg(long, default_value_t = false)]
+    force: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum AccountCommands {
     /// List all connected accounts (non-secret summaries).
     List,
     /// Fetch a single connected account summary.
     Get { account_id: String },
-    /// Register or update a connected account.
-    Add {
-        #[arg(long)]
-        account_id: String,
-        #[arg(long)]
-        provider: String,
-        #[arg(long)]
-        display_name: String,
-        #[arg(long, value_enum, default_value_t = SchemeArg::Oauth2Rotating)]
-        scheme: SchemeArg,
-        #[arg(long, value_enum, default_value_t = CustodyArg::ProxyOnly)]
-        custody_mode: CustodyArg,
-        #[arg(long = "upstream")]
-        allowed_upstreams: Vec<String>,
-        #[arg(long)]
-        token_endpoint: Option<String>,
-        #[arg(long)]
-        client_id: Option<String>,
-        #[arg(long)]
-        access_token: Option<String>,
-        #[arg(long)]
-        refresh_token: Option<String>,
-    },
-    /// Revoke a connected account so it can no longer proxy or issue leases.
+    /// Register a new connected account (refuses overwrite unless `--force` is set).
+    Add(Box<AccountAddArgs>),
+    /// Revoke a connected account, wiping encrypted tokens and purging idempotency keys.
     Revoke { account_id: String },
 }
 
@@ -131,16 +166,22 @@ enum ProxyCommands {
         bind: String,
         #[arg(long, default_value_t = 900)]
         max_lease_ttl_secs: i64,
+        /// Caller bearer token required for proxy and lease endpoints (H1, H2).
+        #[arg(long, env = "AGENT_IDENTITIES_PROXY_TOKEN", hide_env_values = true)]
+        proxy_token: Option<String>,
+        /// Additional allowed Host header hostnames (without port).
+        #[arg(long = "allowed-host")]
+        allowed_hosts: Vec<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum KeyringCommands {
-    /// Re-encrypt all persisted envelopes from `--old-key` to `--new-key-id` / `--new-key`.
+    /// Re-encrypt all persisted envelopes from the active master key to `--new-key-id`.
     Rotate {
         #[arg(long)]
         new_key_id: String,
-        #[arg(long)]
+        #[arg(long, env = "AGENT_IDENTITIES_NEW_MASTER_KEY", hide_env_values = true)]
         new_key: String,
     },
 }
@@ -187,10 +228,23 @@ impl From<CustodyArg> for CustodyMode {
     }
 }
 
-fn load_keyring(key_id: &str, master_key: Option<&str>) -> Result<EnvelopeKeyring, String> {
-    let key = match master_key {
-        Some(b64) => KeyMaterial::from_base64(b64).map_err(|e| e.to_string())?,
-        None => KeyMaterial::generate(),
+/// M4: Require an explicit master key from `--master-key` / env or `--master-key-file`.
+fn load_required_keyring(
+    key_id: &str,
+    master_key: Option<&str>,
+    master_key_file: Option<&PathBuf>,
+) -> Result<EnvelopeKeyring, String> {
+    let key = if let Some(b64) = master_key {
+        KeyMaterial::from_base64(b64).map_err(|e| e.to_string())?
+    } else if let Some(path) = master_key_file {
+        let contents =
+            fs::read_to_string(path).map_err(|e| format!("failed to read master key file: {e}"))?;
+        KeyMaterial::from_base64(&contents).map_err(|e| e.to_string())?
+    } else {
+        return Err(
+            "missing master key: set AGENT_IDENTITIES_MASTER_KEY or pass --master-key-file"
+                .to_string(),
+        );
     };
     EnvelopeKeyring::new(key_id, key).map_err(|e| e.to_string())
 }
@@ -213,7 +267,6 @@ async fn main() {
 async fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let store = Arc::new(SqliteAccountStore::open(&cli.db).map_err(|e| e.to_string())?);
-    let keyring = Arc::new(load_keyring(&cli.key_id, cli.master_key.as_deref())?);
 
     match cli.command {
         Commands::Account { command } => match command {
@@ -236,19 +289,36 @@ async fn run() -> Result<(), String> {
                     serde_json::to_string_pretty(&acct.summary()).map_err(|e| e.to_string())?
                 );
             }
-            AccountCommands::Add {
-                account_id,
-                provider,
-                display_name,
-                scheme,
-                custody_mode,
-                allowed_upstreams,
-                token_endpoint,
-                client_id,
-                access_token,
-                refresh_token,
-            } => {
+            AccountCommands::Add(args) => {
+                let AccountAddArgs {
+                    account_id,
+                    provider,
+                    display_name,
+                    scheme,
+                    custody_mode,
+                    allowed_upstreams,
+                    granted_scopes,
+                    token_endpoint,
+                    client_id,
+                    access_token,
+                    refresh_token,
+                    access_token_expires_at,
+                    force,
+                } = *args;
+                let keyring = load_required_keyring(
+                    &cli.key_id,
+                    cli.master_key.as_deref(),
+                    cli.master_key_file.as_ref(),
+                )?;
                 let now = Utc::now();
+                let parsed_expiry = match access_token_expires_at {
+                    Some(raw) => Some(
+                        DateTime::parse_from_rfc3339(&raw)
+                            .map_err(|e| format!("invalid --access-token-expires-at: {e}"))?
+                            .with_timezone(&Utc),
+                    ),
+                    None => None,
+                };
                 let encrypted_access_token = match access_token {
                     Some(ref tok) => Some(
                         keyring
@@ -273,7 +343,9 @@ async fn run() -> Result<(), String> {
                     custody_mode: custody_mode.into(),
                     rotation_state: RotationState::Active,
                     token_generation: 1,
+                    fencing_token: 0,
                     allowed_upstreams,
+                    granted_scopes,
                     metadata: BTreeMap::new(),
                     token_endpoint,
                     client_id,
@@ -282,36 +354,34 @@ async fn run() -> Result<(), String> {
                     encrypted_client_secret: None,
                     encrypted_cookie_header: None,
                     encrypted_csrf_token: None,
-                    access_token_expires_at: None,
+                    access_token_expires_at: parsed_expiry,
                     pending_rotation: None,
                     created_at: now,
                     updated_at: now,
                 };
                 acct.validate(cli.allow_loopback_http)
                     .map_err(|e| e.to_string())?;
-                store
-                    .upsert_account(&acct)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                // M6: Refuse to overwrite existing accounts unless --force is explicitly passed.
+                if force {
+                    store
+                        .upsert_account(&acct)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    store
+                        .insert_account(&acct)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&acct.summary()).map_err(|e| e.to_string())?
                 );
             }
             AccountCommands::Revoke { account_id } => {
-                let mut acct = store
-                    .get_account(&account_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("account '{account_id}' not found"))?;
-                acct.rotation_state = RotationState::Revoked;
-                acct.encrypted_access_token = None;
-                acct.encrypted_refresh_token = None;
-                acct.encrypted_cookie_header = None;
-                acct.encrypted_csrf_token = None;
-                acct.updated_at = Utc::now();
-                store
-                    .upsert_account(&acct)
+                // H8: Wipes secret envelopes and purges idempotency keys atomically.
+                let acct = store
+                    .revoke_account(&account_id, Utc::now())
                     .await
                     .map_err(|e| e.to_string())?;
                 println!(
@@ -327,16 +397,50 @@ async fn run() -> Result<(), String> {
                 scopes,
                 reveal,
             } => {
+                let keyring = load_required_keyring(
+                    &cli.key_id,
+                    cli.master_key.as_deref(),
+                    cli.master_key_file.as_ref(),
+                )?;
                 let acct = store
                     .get_account(&account_id)
                     .await
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("account '{account_id}' not found"))?;
-                if acct.custody_mode != CustodyMode::ShortLivedLease {
+                // M7 + H5: Enforce custody_mode, active state, non-static scheme, expiry, and scopes.
+                if acct.custody_mode != CustodyMode::ShortLivedLease
+                    || acct.scheme.is_static_lease_forbidden()
+                {
                     return Err(format!(
-                        "lease issuance forbidden for proxy_only account '{account_id}'"
+                        "lease issuance forbidden for account '{account_id}'"
                     ));
                 }
+                if acct.rotation_state != RotationState::Active {
+                    return Err(format!(
+                        "account '{account_id}' is not active (state={})",
+                        acct.rotation_state
+                    ));
+                }
+                let now = Utc::now();
+                let tok_exp = acct.access_token_expires_at.ok_or_else(|| {
+                    "account access token has no bounded expiry timestamp".to_string()
+                })?;
+                if tok_exp <= now {
+                    return Err("account access token has expired".to_string());
+                }
+                let clamped_ttl = ttl_seconds.clamp(1, 900);
+                let expires_at = tok_exp.min(now + chrono::Duration::seconds(clamped_ttl));
+                let effective_scopes: Vec<String> = if scopes.is_empty() {
+                    acct.granted_scopes.clone()
+                } else {
+                    let allowed: HashSet<&str> =
+                        acct.granted_scopes.iter().map(String::as_str).collect();
+                    scopes
+                        .into_iter()
+                        .filter(|s| allowed.contains(s.as_str()))
+                        .collect()
+                };
+
                 let env = acct
                     .encrypted_access_token
                     .as_ref()
@@ -345,14 +449,13 @@ async fn run() -> Result<(), String> {
                     .decrypt_str(&acct.account_id, "access_token", acct.token_generation, env)
                     .map_err(|e| e.to_string())?;
                 let secret = SecretString::new(plain.as_str()).map_err(|e| e.to_string())?;
-                let clamped_ttl = ttl_seconds.clamp(1, 900);
                 let lease = AccessLease::new(
                     Uuid::new_v4().to_string(),
                     acct.account_id.clone(),
                     acct.token_generation,
                     secret,
-                    Utc::now() + chrono::Duration::seconds(clamped_ttl),
-                    scopes,
+                    expires_at,
+                    effective_scopes,
                 );
                 let out = if reveal {
                     json!({
@@ -373,6 +476,11 @@ async fn run() -> Result<(), String> {
             }
         },
         Commands::Rotate { account_id } => {
+            let keyring = Arc::new(load_required_keyring(
+                &cli.key_id,
+                cli.master_key.as_deref(),
+                cli.master_key_file.as_ref(),
+            )?);
             let plugins = Arc::new(PluginRegistry::with_defaults());
             let coordinator = RotationCoordinator::new(store, keyring, plugins);
             let res = coordinator
@@ -395,20 +503,54 @@ async fn run() -> Result<(), String> {
             ProxyCommands::Serve {
                 bind,
                 max_lease_ttl_secs,
+                proxy_token,
+                mut allowed_hosts,
             } => {
+                let keyring = Arc::new(load_required_keyring(
+                    &cli.key_id,
+                    cli.master_key.as_deref(),
+                    cli.master_key_file.as_ref(),
+                )?);
+                let token_raw = proxy_token.ok_or_else(|| {
+                    "missing proxy caller token: set AGENT_IDENTITIES_PROXY_TOKEN or pass --proxy-token"
+                        .to_string()
+                })?;
+                let caller_token = SecretString::new(token_raw).map_err(|e| e.to_string())?;
+
+                let addr: SocketAddr = bind
+                    .parse()
+                    .map_err(|e| format!("invalid --bind address '{bind}': {e}"))?;
+                if !addr.ip().is_loopback() {
+                    tracing::warn!("binding proxy to non-loopback address {addr}");
+                }
+                if allowed_hosts.is_empty() {
+                    if addr.ip().is_loopback() {
+                        allowed_hosts = vec![
+                            "127.0.0.1".to_string(),
+                            "localhost".to_string(),
+                            "::1".to_string(),
+                            "[::1]".to_string(),
+                        ];
+                    } else {
+                        allowed_hosts = vec![addr.ip().to_string()];
+                    }
+                }
+
                 let state = ProxyState::new(
                     store,
                     keyring,
                     ProxyConfig {
                         max_lease_ttl_secs,
                         allow_loopback_http: cli.allow_loopback_http,
+                        caller_tokens: vec![caller_token],
+                        allowed_hosts,
                         ..ProxyConfig::default()
                     },
                 )
                 .map_err(|e| e.to_string())?;
                 let app = build_router(state);
-                let listener = TcpListener::bind(&bind).await.map_err(|e| e.to_string())?;
-                tracing::info!("agent-identities proxy listening on {bind}");
+                let listener = TcpListener::bind(&addr).await.map_err(|e| e.to_string())?;
+                tracing::info!("agent-identities proxy listening on {addr}");
                 axum::serve(listener, app)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -419,17 +561,26 @@ async fn run() -> Result<(), String> {
                 new_key_id,
                 new_key,
             } => {
-                let mut kr = load_keyring(&cli.key_id, cli.master_key.as_deref())?;
+                let mut kr = load_required_keyring(
+                    &cli.key_id,
+                    cli.master_key.as_deref(),
+                    cli.master_key_file.as_ref(),
+                )?;
                 let km = KeyMaterial::from_base64(&new_key).map_err(|e| e.to_string())?;
                 kr.insert_key(&new_key_id, km).map_err(|e| e.to_string())?;
                 kr.set_active_kid(&new_key_id).map_err(|e| e.to_string())?;
 
                 let accounts = store.list_accounts().await.map_err(|e| e.to_string())?;
                 let mut rotated_envelopes = 0usize;
-                for mut acct in accounts {
+                for acct in accounts {
                     let mut changed = false;
                     let id = acct.account_id.clone();
                     let generation = acct.token_generation;
+                    let mut new_access = acct.encrypted_access_token.clone();
+                    let mut new_refresh = acct.encrypted_refresh_token.clone();
+                    let mut new_client = acct.encrypted_client_secret.clone();
+                    let mut new_cookie = acct.encrypted_cookie_header.clone();
+                    let mut new_csrf = acct.encrypted_csrf_token.clone();
 
                     macro_rules! reenc_field {
                         ($slot:expr, $field_name:expr) => {
@@ -446,16 +597,31 @@ async fn run() -> Result<(), String> {
                         };
                     }
 
-                    reenc_field!(acct.encrypted_access_token, "access_token");
-                    reenc_field!(acct.encrypted_refresh_token, "refresh_token");
-                    reenc_field!(acct.encrypted_client_secret, "client_secret");
-                    reenc_field!(acct.encrypted_cookie_header, "cookie_header");
-                    reenc_field!(acct.encrypted_csrf_token, "csrf_token");
+                    reenc_field!(new_access, "access_token");
+                    reenc_field!(new_refresh, "refresh_token");
+                    reenc_field!(new_client, "client_secret");
+                    reenc_field!(new_cookie, "cookie_header");
+                    reenc_field!(new_csrf, "csrf_token");
 
                     if changed {
-                        acct.updated_at = Utc::now();
+                        // H7: CAS update so keyring rotation never clobbers a concurrent rotation/revoke.
                         store
-                            .upsert_account(&acct)
+                            .update_envelopes_cas(&UpdateEnvelopesCasRequest {
+                                account_id: id,
+                                expected_generation: generation,
+                                expected_fencing_token: acct.fencing_token,
+                                expected_rotation_state: acct.rotation_state,
+                                expected_pending_rotation_id: acct
+                                    .pending_rotation
+                                    .as_ref()
+                                    .map(|p| p.rotation_id.clone()),
+                                encrypted_access_token: new_access,
+                                encrypted_refresh_token: new_refresh,
+                                encrypted_client_secret: new_client,
+                                encrypted_cookie_header: new_cookie,
+                                encrypted_csrf_token: new_csrf,
+                                updated_at: Utc::now(),
+                            })
                             .await
                             .map_err(|e| e.to_string())?;
                     }
