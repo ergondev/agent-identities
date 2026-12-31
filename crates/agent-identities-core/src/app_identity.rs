@@ -34,7 +34,7 @@ pub const MAX_APP_IDENTITY_ID_LEN: usize = 64;
 pub const MAX_APPROVAL_REF_LEN: usize = 128;
 
 /// Maximum length for `appIdentifier`.
-pub const MAX_APP_IDENTIFIER_LEN: usize = 256;
+pub const MAX_APP_IDENTIFIER_LEN: usize = 128;
 
 /// Maximum number of `distributionTargets` per `AppIdentityV1`.
 pub const MAX_DISTRIBUTION_TARGETS: usize = 16;
@@ -223,30 +223,11 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-fn is_true(v: &bool) -> bool {
-    *v
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_generation() -> u64 {
-    1
-}
-
-fn is_default_generation(g: &u64) -> bool {
-    *g == 1
-}
-
-fn is_default_custody_mode(m: &CustodyMode) -> bool {
-    *m == CustodyMode::ProxyOnly
-}
-
 /// Distribution target configuration for a vendor and one or more platforms.
 ///
-/// Its `Debug` implementation strictly redacts `credential_ref` and `signing_cert_refs`
-/// using [`DENY_NEVER_PRINT`] markers.
+/// Matches the canonical `agent-foundry.app-identity.v1` JSON Schema without extra store
+/// metadata fields. Its `Debug` implementation strictly redacts `credential_ref` and
+/// `signing_cert_refs` using [`DENY_NEVER_PRINT`] markers.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DistributionTargetV1 {
@@ -259,10 +240,6 @@ pub struct DistributionTargetV1 {
     pub signing_cert_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub direct_distribution: bool,
-    #[serde(default, skip_serializing_if = "is_default_custody_mode")]
-    pub custody_mode: CustodyMode,
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub enabled: bool,
 }
 
 impl DistributionTargetV1 {
@@ -351,15 +328,16 @@ impl fmt::Debug for DistributionTargetV1 {
             .field("app_identifier", &self.app_identifier)
             .field("permission_template", &self.permission_template)
             .field("direct_distribution", &self.direct_distribution)
-            .field("custody_mode", &self.custody_mode)
             .field("credential_ref", &DENY_NEVER_PRINT)
             .field("signing_cert_refs", &redacted_certs)
-            .field("enabled", &self.enabled)
             .finish()
     }
 }
 
 /// Vendor-neutral multi-platform application identity record (`agent-foundry.app-identity.v1`).
+///
+/// Strictly matches the canonical JSON Schema with zero store-metadata fields on the wire.
+/// Store CAS metadata (`generation`, `created_at`, `updated_at`) lives in [`StoredAppIdentityRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppIdentityV1 {
@@ -374,15 +352,6 @@ pub struct AppIdentityV1 {
     #[serde(default)]
     pub status: AppIdentityState,
     pub approval_ref: String,
-    #[serde(
-        default = "default_generation",
-        skip_serializing_if = "is_default_generation"
-    )]
-    pub generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl AppIdentityV1 {
@@ -412,13 +381,6 @@ impl AppIdentityV1 {
 
         validate_approval_ref("approvalRef", &self.approval_ref)?;
 
-        if self.generation == 0 || self.generation > MAX_GENERATION {
-            return Err(CoreError::Validation {
-                field: "generation",
-                reason: format!("generation must be in 1..={MAX_GENERATION}"),
-            });
-        }
-
         if self.distribution_targets.is_empty()
             || self.distribution_targets.len() > MAX_DISTRIBUTION_TARGETS
         {
@@ -433,10 +395,13 @@ impl AppIdentityV1 {
         let mut seen_pairs = BTreeSet::new();
         for target in &self.distribution_targets {
             target.validate()?;
-            if self.status == AppIdentityState::Revoked && target.enabled {
+            if target.vendor == DistributionStore::Apple
+                && self.custody_mode != CustodyMode::ProxyOnly
+            {
                 return Err(CoreError::Validation {
-                    field: "distributionTargets.enabled",
-                    reason: "revoked app identity must not have enabled targets".to_string(),
+                    field: "custodyMode",
+                    reason: "app identities with Apple targets must use custodyMode 'proxy_only'"
+                        .to_string(),
                 });
             }
             for platform in &target.platforms {
@@ -449,16 +414,6 @@ impl AppIdentityV1 {
                         ),
                     });
                 }
-            }
-            if self.custody_mode == CustodyMode::ProxyOnly
-                && target.custody_mode == CustodyMode::ShortLivedLease
-            {
-                return Err(CoreError::Validation {
-                    field: "distributionTargets.custodyMode",
-                    reason:
-                        "target cannot widen app custodyMode from proxy_only to short_lived_lease"
-                            .to_string(),
-                });
             }
         }
         Ok(())
@@ -477,85 +432,127 @@ impl AppIdentityV1 {
         }
         Ok(())
     }
+}
 
-    /// Activate a `PendingBootstrap` identity after verifying non-empty `approval_ref`.
-    pub fn activate(&mut self, at: DateTime<Utc>) -> Result<(), CoreError> {
-        validate_approval_ref("approvalRef", &self.approval_ref)?;
-        self.validate_transition_to(AppIdentityState::Active)?;
-        self.status = AppIdentityState::Active;
-        self.updated_at = Some(at);
+/// Persisted wrapper around [`AppIdentityV1`] carrying store CAS metadata outside the wire schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAppIdentityRecord {
+    pub identity: AppIdentityV1,
+    pub generation: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl StoredAppIdentityRecord {
+    /// Construct a new stored record at generation 1.
+    pub fn new(identity: AppIdentityV1, at: DateTime<Utc>) -> Self {
+        Self {
+            identity,
+            generation: 1,
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    /// Validate both the inner [`AppIdentityV1`] document and store CAS generation bounds.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        self.identity.validate()?;
+        if self.generation == 0 || self.generation > MAX_GENERATION {
+            return Err(CoreError::Validation {
+                field: "generation",
+                reason: format!("generation must be in 1..={MAX_GENERATION}"),
+            });
+        }
         Ok(())
+    }
+
+    /// Activate a `PendingBootstrap` identity after validating the full record and bumping
+    /// `generation`. Rejects `Rotating -> Active`, `Active -> Active`, and `Revoked -> Active`.
+    pub fn activate(&mut self, at: DateTime<Utc>) -> Result<u64, CoreError> {
+        self.validate()?;
+        if self.identity.status != AppIdentityState::PendingBootstrap {
+            return Err(CoreError::Validation {
+                field: "status",
+                reason: format!(
+                    "cannot activate from status '{}'; expected 'pending_bootstrap'",
+                    self.identity.status
+                ),
+            });
+        }
+        let next = next_generation(self.generation)?;
+        self.identity.status = AppIdentityState::Active;
+        self.generation = next;
+        self.updated_at = at;
+        Ok(self.generation)
     }
 
     /// Begin a rotation cycle. Only valid from [`AppIdentityState::Active`].
     ///
     /// Increments `generation` so concurrent CAS updates cannot both start rotation.
     pub fn begin_rotation(&mut self, at: DateTime<Utc>) -> Result<u64, CoreError> {
-        if self.status != AppIdentityState::Active {
+        if self.identity.status != AppIdentityState::Active {
             return Err(CoreError::Validation {
                 field: "status",
                 reason: format!(
                     "cannot begin rotation from status '{}'; expected 'active'",
-                    self.status
+                    self.identity.status
                 ),
             });
         }
         self.generation = next_generation(self.generation)?;
-        self.status = AppIdentityState::Rotating;
-        self.updated_at = Some(at);
+        self.identity.status = AppIdentityState::Rotating;
+        self.updated_at = at;
         Ok(self.generation)
     }
 
     /// Commit an in-flight rotation, incrementing `generation` and returning to `Active`.
     pub fn commit_rotation(&mut self, at: DateTime<Utc>) -> Result<u64, CoreError> {
-        if self.status != AppIdentityState::Rotating {
+        if self.identity.status != AppIdentityState::Rotating {
             return Err(CoreError::Validation {
                 field: "status",
                 reason: format!(
                     "cannot commit rotation from status '{}'; expected 'rotating'",
-                    self.status
+                    self.identity.status
                 ),
             });
         }
         self.generation = next_generation(self.generation)?;
-        self.status = AppIdentityState::Active;
-        self.updated_at = Some(at);
+        self.identity.status = AppIdentityState::Active;
+        self.updated_at = at;
         Ok(self.generation)
     }
 
     /// Abort an in-flight rotation, incrementing `generation` and returning to `Active`.
     pub fn abort_rotation(&mut self, at: DateTime<Utc>) -> Result<u64, CoreError> {
-        if self.status != AppIdentityState::Rotating {
+        if self.identity.status != AppIdentityState::Rotating {
             return Err(CoreError::Validation {
                 field: "status",
                 reason: format!(
                     "cannot abort rotation from status '{}'; expected 'rotating'",
-                    self.status
+                    self.identity.status
                 ),
             });
         }
         self.generation = next_generation(self.generation)?;
-        self.status = AppIdentityState::Active;
-        self.updated_at = Some(at);
+        self.identity.status = AppIdentityState::Active;
+        self.updated_at = at;
         Ok(self.generation)
     }
 
-    /// Revoke the application identity, disabling all targets and incrementing `generation`.
+    /// Revoke the application identity and increment `generation`.
     ///
-    /// Sets `status = Revoked` and disables all targets *before* incrementing `generation`
-    /// so a generation cap/overflow error can never leave the identity active.
+    /// Sets `status = Revoked` *before* incrementing `generation` so a generation cap/overflow
+    /// error can never leave the identity active.
     pub fn revoke(&mut self, at: DateTime<Utc>) -> Result<u64, CoreError> {
-        if self.status == AppIdentityState::Revoked {
+        if self.identity.status == AppIdentityState::Revoked {
             return Err(CoreError::Validation {
                 field: "status",
                 reason: "app identity is already revoked".to_string(),
             });
         }
-        self.status = AppIdentityState::Revoked;
-        for target in &mut self.distribution_targets {
-            target.enabled = false;
-        }
-        self.updated_at = Some(at);
+        self.identity.status = AppIdentityState::Revoked;
+        self.updated_at = at;
         self.generation = next_generation(self.generation)?;
         Ok(self.generation)
     }
@@ -581,8 +578,47 @@ pub struct SigningMaterialRequest {
     pub secret_namespace: String,
     pub vendor: DistributionStore,
     pub platform: TargetPlatform,
+    pub app_identifier: String,
     pub requested_generation: u64,
     pub ttl_seconds: Option<u64>,
+}
+
+impl SigningMaterialRequest {
+    /// Validate that this request targets an authorised `(vendor, platform, app_identifier)`
+    /// entry on `identity` and matches its `app_identity_id` and `secret_namespace`.
+    pub fn validate_against<'a>(
+        &self,
+        identity: &'a AppIdentityV1,
+    ) -> Result<&'a DistributionTargetV1, CoreError> {
+        validate_app_identifier("appIdentifier", &self.app_identifier)?;
+        if self.app_identity_id != identity.app_identity_id {
+            return Err(CoreError::Validation {
+                field: "appIdentityId",
+                reason: "request appIdentityId does not match identity".to_string(),
+            });
+        }
+        if self.secret_namespace != identity.secret_namespace {
+            return Err(CoreError::Validation {
+                field: "secretNamespace",
+                reason: "request secretNamespace does not match identity".to_string(),
+            });
+        }
+        let target = identity
+            .distribution_targets
+            .iter()
+            .find(|t| t.vendor == self.vendor && t.platforms.contains(&self.platform))
+            .ok_or_else(|| CoreError::Validation {
+                field: "distributionTargets",
+                reason: "no matching distribution target for vendor and platform".to_string(),
+            })?;
+        if target.app_identifier != self.app_identifier {
+            return Err(CoreError::Validation {
+                field: "appIdentifier",
+                reason: "request appIdentifier does not match target appIdentifier".to_string(),
+            });
+        }
+        Ok(target)
+    }
 }
 
 /// Opaque signing material handle returned by [`SigningMaterialBroker`].
@@ -632,8 +668,8 @@ impl SigningMaterialHandle {
         })
     }
 
-    /// Construct a `ShortLivedLease` handle. Fails if `target_custody_mode` is `ProxyOnly`
-    /// or if the lease expiry exceeds `expires_at`.
+    /// Construct a `ShortLivedLease` handle. Fails if `vendor` is [`DistributionStore::Apple`],
+    /// if `target_custody_mode` is `ProxyOnly`, or if the lease expiry exceeds `expires_at`.
     #[allow(clippy::too_many_arguments)]
     pub fn short_lived_lease(
         target_custody_mode: CustodyMode,
@@ -646,6 +682,13 @@ impl SigningMaterialHandle {
         material: SecretString,
         lease: AccessLease,
     ) -> Result<Self, CoreError> {
+        if vendor == DistributionStore::Apple {
+            return Err(CoreError::Validation {
+                field: "vendor",
+                reason: "Apple targets must remain proxy_only and cannot use short_lived_lease"
+                    .to_string(),
+            });
+        }
         if target_custody_mode != CustodyMode::ShortLivedLease {
             return Err(CoreError::Validation {
                 field: "custodyMode",
@@ -738,19 +781,25 @@ impl fmt::Debug for SigningMaterialHandle {
     }
 }
 
-/// Pluggable persistence contract for [`AppIdentityV1`] records.
+/// Pluggable persistence contract for [`StoredAppIdentityRecord`] entries.
 #[async_trait]
 pub trait AppIdentityStore: Send + Sync {
-    async fn get_app_identity(&self, app_identity_id: &str) -> StoreResult<Option<AppIdentityV1>>;
+    async fn get_app_identity(
+        &self,
+        app_identity_id: &str,
+    ) -> StoreResult<Option<StoredAppIdentityRecord>>;
 
-    async fn get_by_namespace(&self, secret_namespace: &str) -> StoreResult<Option<AppIdentityV1>>;
+    async fn get_by_namespace(
+        &self,
+        secret_namespace: &str,
+    ) -> StoreResult<Option<StoredAppIdentityRecord>>;
 
-    async fn insert_app_identity(&self, identity: &AppIdentityV1) -> StoreResult<()>;
+    async fn insert_app_identity(&self, record: &StoredAppIdentityRecord) -> StoreResult<()>;
 
     async fn update_app_identity_cas(
         &self,
         expected_generation: u64,
-        identity: &AppIdentityV1,
+        record: &StoredAppIdentityRecord,
     ) -> StoreResult<()>;
 
     async fn revoke_app_identity(
@@ -758,9 +807,9 @@ pub trait AppIdentityStore: Send + Sync {
         app_identity_id: &str,
         expected_generation: u64,
         updated_at: DateTime<Utc>,
-    ) -> StoreResult<AppIdentityV1>;
+    ) -> StoreResult<StoredAppIdentityRecord>;
 
-    async fn list_app_identities(&self) -> StoreResult<Vec<AppIdentityV1>>;
+    async fn list_app_identities(&self) -> StoreResult<Vec<StoredAppIdentityRecord>>;
 }
 
 /// Pluggable broker for obtaining signing material or proxy handles without exposing raw keys.
@@ -826,7 +875,8 @@ pub fn validate_approval_ref(field: &'static str, value: &str) -> Result<(), Cor
     Ok(())
 }
 
-fn validate_app_identifier(field: &'static str, value: &str) -> Result<(), CoreError> {
+/// Validate `appIdentifier` against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` without `..`.
+pub fn validate_app_identifier(field: &'static str, value: &str) -> Result<(), CoreError> {
     validate_no_control_chars(field, value)?;
     if value.is_empty() || value.len() > MAX_APP_IDENTIFIER_LEN {
         return Err(CoreError::Validation {
@@ -834,19 +884,32 @@ fn validate_app_identifier(field: &'static str, value: &str) -> Result<(), CoreE
             reason: format!("must be between 1 and {MAX_APP_IDENTIFIER_LEN} characters"),
         });
     }
-    if value
-        .chars()
-        .any(|c| c.is_whitespace() || is_zero_width_or_bidi(c))
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(CoreError::Validation {
+            field,
+            reason: "must start with an ASCII letter or digit".to_string(),
+        });
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(CoreError::Validation {
             field,
-            reason: "must not contain whitespace or zero-width/bidi characters".to_string(),
+            reason: "must contain only ASCII letters, digits, '.', '_', '-'".to_string(),
+        });
+    }
+    if value.contains("..") {
+        return Err(CoreError::Validation {
+            field,
+            reason: "must not contain '..' traversal".to_string(),
         });
     }
     Ok(())
 }
 
-/// Validate a repository slug of the form `<org>/<repo>`.
+/// Validate a canonical lowercase repository slug matching `^[a-z0-9._-]+/[a-z0-9._-]+$`.
 pub fn validate_repository(field: &'static str, value: &str) -> Result<(), CoreError> {
     validate_no_control_chars(field, value)?;
     if value.len() < 3 || value.len() > MAX_REPOSITORY_LEN {
@@ -855,10 +918,10 @@ pub fn validate_repository(field: &'static str, value: &str) -> Result<(), CoreE
             reason: format!("must be between 3 and {MAX_REPOSITORY_LEN} characters"),
         });
     }
-    if value.chars().any(is_zero_width_or_bidi) {
+    if !value.is_ascii() || value.chars().any(is_zero_width_or_bidi) {
         return Err(CoreError::Validation {
             field,
-            reason: "repository contains forbidden zero-width or bidi characters".to_string(),
+            reason: "repository must contain only lowercase ASCII characters".to_string(),
         });
     }
     let Some((org, repo)) = value.split_once('/') else {
@@ -874,18 +937,19 @@ pub fn validate_repository(field: &'static str, value: &str) -> Result<(), CoreE
                 .to_string(),
         });
     }
-    let valid_org = |part: &str| part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    let valid_repo = |part: &str| {
-        !part.starts_with('.')
+    let valid_segment = |part: &str| {
+        part != "."
+            && part != ".."
             && !part.contains("..")
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && part.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
     };
-    if !valid_org(org) || !valid_repo(repo) {
+    if !valid_segment(org) || !valid_segment(repo) {
         return Err(CoreError::Validation {
             field,
-            reason: "repository segments contain forbidden characters or traversal".to_string(),
+            reason: "repository segments must match lowercase '[a-z0-9._-]+' without traversal"
+                .to_string(),
         });
     }
     Ok(())
@@ -1057,7 +1121,6 @@ mod tests {
         vendor: DistributionStore,
         platforms: Vec<TargetPlatform>,
         app_identifier: &str,
-        custody_mode: CustodyMode,
     ) -> DistributionTargetV1 {
         DistributionTargetV1 {
             vendor,
@@ -1067,8 +1130,6 @@ mod tests {
             credential_ref: format!("vault://app/acme-widgets/{vendor}/key"),
             signing_cert_refs: vec!["org:acme/apple-distribution-cert".to_string()],
             direct_distribution: false,
-            custody_mode,
-            enabled: true,
         }
     }
 
@@ -1086,10 +1147,15 @@ mod tests {
             custody_mode,
             status,
             approval_ref: "mo-955iys".to_string(),
-            generation: 1,
-            created_at: Some(sample_time()),
-            updated_at: Some(sample_time()),
         }
+    }
+
+    fn make_record(
+        custody_mode: CustodyMode,
+        status: AppIdentityState,
+        targets: Vec<DistributionTargetV1>,
+    ) -> StoredAppIdentityRecord {
+        StoredAppIdentityRecord::new(make_app(custody_mode, status, targets), sample_time())
     }
 
     #[test]
@@ -1102,7 +1168,6 @@ mod tests {
                     DistributionStore::Apple,
                     vec![TargetPlatform::Ios, TargetPlatform::Macos],
                     "com.acme.widgets",
-                    CustodyMode::ProxyOnly,
                 ),
                 make_target(
                     DistributionStore::EpicGames,
@@ -1114,7 +1179,6 @@ mod tests {
                         TargetPlatform::Ios,
                     ],
                     "acme-widgets-epic",
-                    CustodyMode::ProxyOnly,
                 ),
             ],
         );
@@ -1122,24 +1186,51 @@ mod tests {
     }
 
     #[test]
-    fn default_status_is_pending_bootstrap() {
+    fn default_status_is_pending_bootstrap_and_activate_validates_and_bumps_generation() {
         assert_eq!(
             AppIdentityState::default(),
             AppIdentityState::PendingBootstrap
         );
-        let mut app = make_app(
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 31, 13, 0, 0).unwrap();
+        let mut record = make_record(
             CustodyMode::ProxyOnly,
             AppIdentityState::PendingBootstrap,
             vec![make_target(
                 DistributionStore::GooglePlay,
                 vec![TargetPlatform::Android],
                 "com.acme.widgets",
-                CustodyMode::ProxyOnly,
             )],
         );
-        app.approval_ref = "   ".to_string();
-        assert!(app.activate(sample_time()).is_err());
-        assert_eq!(app.status, AppIdentityState::PendingBootstrap);
+        record.identity.approval_ref = "   ".to_string();
+        assert!(record.activate(t1).is_err());
+        assert_eq!(record.identity.status, AppIdentityState::PendingBootstrap);
+        assert_eq!(record.generation, 1);
+
+        // Zero-target activation must be rejected.
+        record.identity.approval_ref = "mo-955iys".to_string();
+        record.identity.distribution_targets.clear();
+        assert!(record.activate(t1).is_err());
+        assert_eq!(record.identity.status, AppIdentityState::PendingBootstrap);
+        assert_eq!(record.generation, 1);
+
+        // Valid PendingBootstrap -> Active bumps generation.
+        record.identity.distribution_targets.push(make_target(
+            DistributionStore::GooglePlay,
+            vec![TargetPlatform::Android],
+            "com.acme.widgets",
+        ));
+        let next_gen = record.activate(t1).unwrap();
+        assert_eq!(next_gen, 2);
+        assert_eq!(record.generation, 2);
+        assert_eq!(record.identity.status, AppIdentityState::Active);
+        assert_eq!(record.updated_at, t1);
+
+        // Rotating -> activate() must be rejected.
+        let g3 = record.begin_rotation(t1).unwrap();
+        assert_eq!(g3, 3);
+        assert!(record.activate(t1).is_err());
+        assert_eq!(record.identity.status, AppIdentityState::Rotating);
+        assert_eq!(record.generation, 3);
     }
 
     #[test]
@@ -1151,7 +1242,6 @@ mod tests {
                 DistributionStore::GooglePlay,
                 vec![TargetPlatform::Ios],
                 "com.acme.app",
-                CustodyMode::ProxyOnly,
             )],
         );
         app.secret_namespace = "app:acme/other".to_string();
@@ -1169,7 +1259,6 @@ mod tests {
                     DistributionStore::GooglePlay,
                     vec![TargetPlatform::Android],
                     &format!("com.acme.app.{i}"),
-                    CustodyMode::ProxyOnly,
                 )
             })
             .collect();
@@ -1177,30 +1266,114 @@ mod tests {
     }
 
     #[test]
-    fn rejects_target_custody_widening_and_revoked_enabled_targets() {
-        let app = make_app(
-            CustodyMode::ProxyOnly,
+    fn rejects_apple_short_lived_lease_and_validates_revoked_canonical_apple() {
+        // Apple-only identity with ShortLivedLease must be rejected.
+        let apple_lease = make_app(
+            CustodyMode::ShortLivedLease,
             AppIdentityState::Active,
             vec![make_target(
                 DistributionStore::Apple,
                 vec![TargetPlatform::Visionos],
                 "com.acme.app.vision",
-                CustodyMode::ShortLivedLease,
             )],
         );
-        assert!(app.validate().is_err());
+        assert!(apple_lease.validate().is_err());
 
-        let revoked_with_enabled = make_app(
+        // Mixed Android + Apple identity with ShortLivedLease must be rejected.
+        let mixed_lease = make_app(
+            CustodyMode::ShortLivedLease,
+            AppIdentityState::Active,
+            vec![
+                make_target(
+                    DistributionStore::GooglePlay,
+                    vec![TargetPlatform::Android],
+                    "com.acme.app.android",
+                ),
+                make_target(
+                    DistributionStore::Apple,
+                    vec![TargetPlatform::Ios],
+                    "com.acme.app.ios",
+                ),
+            ],
+        );
+        assert!(mixed_lease.validate().is_err());
+
+        // Canonical revoked Apple spatial identity (no `enabled`, `generation`, `createdAt`, `updatedAt`, or target `custodyMode`).
+        let revoked_json = serde_json::json!({
+            "schemaVersion": "agent-foundry.app-identity.v1",
+            "appIdentityId": "acme-spatial-suite",
+            "repository": "acme/spatial",
+            "secretNamespace": "app:acme/spatial",
+            "distributionTargets": [{
+                "vendor": "apple",
+                "platforms": ["visionos"],
+                "appIdentifier": "com.acme.spatial",
+                "permissionTemplate": "apple_per_app_key_shared_org_cert",
+                "credentialRef": "vault://app/acme-spatial/apple/key",
+                "signingCertRefs": ["org:acme/apple-distribution-cert"]
+            }],
+            "custodyMode": "proxy_only",
+            "status": "revoked",
+            "approvalRef": "mo-955iys"
+        });
+        let revoked: AppIdentityV1 = serde_json::from_value(revoked_json).unwrap();
+        assert_eq!(revoked.status, AppIdentityState::Revoked);
+        assert!(revoked.validate().is_ok());
+    }
+
+    #[test]
+    fn enforces_lowercase_repository_namespace_and_strict_app_identifier() {
+        for bad_repo in ["Acme/widgets", "acme/Widgets", "acme/../other", "acme/"] {
+            assert!(
+                validate_repository("repository", bad_repo).is_err(),
+                "expected repository to be rejected: {bad_repo:?}"
+            );
+        }
+        assert!(validate_repository("repository", "acme.org/my_app-1").is_ok());
+
+        for bad_id in [
+            "",
+            "*",
+            "com.acme/*",
+            "com.acme/app",
+            "com.acme..app",
+            "com.\u{0430}cme.app",
+            ".com.acme.app",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_app_identifier("appIdentifier", bad_id).is_err(),
+                "expected appIdentifier to be rejected: {bad_id:?}"
+            );
+        }
+        assert!(validate_app_identifier("appIdentifier", "com.acme.app_1-beta").is_ok());
+    }
+
+    #[test]
+    fn validates_signing_material_request_app_identifier() {
+        let app = make_app(
             CustodyMode::ProxyOnly,
-            AppIdentityState::Revoked,
+            AppIdentityState::Active,
             vec![make_target(
                 DistributionStore::Apple,
                 vec![TargetPlatform::Ios],
-                "com.acme.app.ios",
-                CustodyMode::ProxyOnly,
+                "com.acme.widgets",
             )],
         );
-        assert!(revoked_with_enabled.validate().is_err());
+        let ok_req = SigningMaterialRequest {
+            app_identity_id: app.app_identity_id.clone(),
+            secret_namespace: app.secret_namespace.clone(),
+            vendor: DistributionStore::Apple,
+            platform: TargetPlatform::Ios,
+            app_identifier: "com.acme.widgets".to_string(),
+            requested_generation: 1,
+            ttl_seconds: Some(300),
+        };
+        assert!(ok_req.validate_against(&app).is_ok());
+
+        let mut bad_req = ok_req;
+        bad_req.app_identifier = "com.acme.other".to_string();
+        assert!(bad_req.validate_against(&app).is_err());
     }
 
     #[test]
@@ -1249,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_prevents_widening_checks_expiry_and_redacts_debug() {
+    fn handle_prevents_widening_rejects_apple_lease_and_redacts_debug() {
         let t0 = sample_time();
         let t1 = Utc.with_ymd_and_hms(2026, 12, 31, 13, 0, 0).unwrap();
         let lease = AccessLease::new(
@@ -1266,8 +1439,8 @@ mod tests {
             CustodyMode::ProxyOnly,
             "handle-1".to_string(),
             "acme-app".to_string(),
-            DistributionStore::Apple,
-            TargetPlatform::Ios,
+            DistributionStore::GooglePlay,
+            TargetPlatform::Android,
             2,
             t1,
             SecretString::new("p12_do_not_print").unwrap(),
@@ -1275,7 +1448,8 @@ mod tests {
         );
         assert!(widened.is_err());
 
-        let handle = SigningMaterialHandle::short_lived_lease(
+        // Apple MUST reject short_lived_lease even when target custody mode is ShortLivedLease.
+        let apple_lease = SigningMaterialHandle::short_lived_lease(
             CustodyMode::ShortLivedLease,
             "handle-2".to_string(),
             "acme-app".to_string(),
@@ -1284,16 +1458,30 @@ mod tests {
             2,
             t1,
             SecretString::new("p12_do_not_print").unwrap(),
+            lease.clone(),
+        );
+        assert!(apple_lease.is_err());
+
+        // Non-Apple target (GooglePlay/Android) may use short_lived_lease, checks expiry, redacts debug.
+        let handle = SigningMaterialHandle::short_lived_lease(
+            CustodyMode::ShortLivedLease,
+            "handle-3".to_string(),
+            "acme-app".to_string(),
+            DistributionStore::GooglePlay,
+            TargetPlatform::Android,
+            2,
+            t1,
+            SecretString::new("play_do_not_print").unwrap(),
             lease,
         )
         .unwrap();
 
-        assert_eq!(handle.expose_material(t0), Some("p12_do_not_print"));
+        assert_eq!(handle.expose_material(t0), Some("play_do_not_print"));
         assert_eq!(handle.expose_material(t1), None);
 
         let handle_dbg = format!("{handle:?}");
         assert!(!handle_dbg.contains("tok_do_not_print"));
-        assert!(!handle_dbg.contains("p12_do_not_print"));
+        assert!(!handle_dbg.contains("play_do_not_print"));
         assert!(handle_dbg.contains(DENY_NEVER_PRINT));
     }
 
@@ -1302,51 +1490,51 @@ mod tests {
         let t1 = Utc.with_ymd_and_hms(2026, 12, 31, 13, 0, 0).unwrap();
         let t2 = Utc.with_ymd_and_hms(2026, 12, 31, 14, 0, 0).unwrap();
 
-        let mut app = make_app(
+        let mut record = make_record(
             CustodyMode::ProxyOnly,
             AppIdentityState::Active,
             vec![make_target(
                 DistributionStore::Apple,
                 vec![TargetPlatform::Ipados],
                 "com.acme.ipad",
-                CustodyMode::ProxyOnly,
             )],
         );
 
-        assert!(app.commit_rotation(t1).is_err());
-        let g2 = app.begin_rotation(t1).unwrap();
+        assert!(record.commit_rotation(t1).is_err());
+        let g2 = record.begin_rotation(t1).unwrap();
         assert_eq!(g2, 2);
-        assert_eq!(app.status, AppIdentityState::Rotating);
-        assert!(app.begin_rotation(t1).is_err());
+        assert_eq!(record.identity.status, AppIdentityState::Rotating);
+        assert!(record.begin_rotation(t1).is_err());
 
-        let g3 = app.abort_rotation(t1).unwrap();
+        let g3 = record.abort_rotation(t1).unwrap();
         assert_eq!(g3, 3);
-        assert_eq!(app.status, AppIdentityState::Active);
+        assert_eq!(record.identity.status, AppIdentityState::Active);
 
-        let g4 = app.begin_rotation(t1).unwrap();
+        let g4 = record.begin_rotation(t1).unwrap();
         assert_eq!(g4, 4);
-        let g5 = app.commit_rotation(t2).unwrap();
+        let g5 = record.commit_rotation(t2).unwrap();
         assert_eq!(g5, 5);
-        assert_eq!(app.status, AppIdentityState::Active);
+        assert_eq!(record.identity.status, AppIdentityState::Active);
 
-        // Revoke even when generation is at MAX_GENERATION must still set Revoked and disable targets.
-        app.generation = MAX_GENERATION;
-        assert!(app.revoke(t2).is_err());
-        assert_eq!(app.status, AppIdentityState::Revoked);
-        assert!(!app.distribution_targets[0].enabled);
+        // Revoke even when generation is at MAX_GENERATION must still set Revoked.
+        record.generation = MAX_GENERATION;
+        assert!(record.revoke(t2).is_err());
+        assert_eq!(record.identity.status, AppIdentityState::Revoked);
 
         assert!(
-            app.validate_transition_to(AppIdentityState::Active)
+            record
+                .identity
+                .validate_transition_to(AppIdentityState::Active)
                 .is_err()
         );
-        assert!(app.begin_rotation(t2).is_err());
-        assert!(app.commit_rotation(t2).is_err());
-        assert!(app.abort_rotation(t2).is_err());
-        assert!(app.revoke(t2).is_err());
+        assert!(record.begin_rotation(t2).is_err());
+        assert!(record.commit_rotation(t2).is_err());
+        assert!(record.abort_rotation(t2).is_err());
+        assert!(record.revoke(t2).is_err());
     }
 
     #[test]
-    fn serde_matches_agent_foundry_schema_v1() {
+    fn serde_matches_agent_foundry_schema_v1_with_no_extra_fields() {
         let app = make_app(
             CustodyMode::ProxyOnly,
             AppIdentityState::PendingBootstrap,
@@ -1354,7 +1542,6 @@ mod tests {
                 DistributionStore::Apple,
                 vec![TargetPlatform::Macos],
                 "com.acme.widgets",
-                CustodyMode::ProxyOnly,
             )],
         );
         let json = serde_json::to_value(&app).unwrap();
@@ -1363,10 +1550,20 @@ mod tests {
         assert_eq!(json["secretNamespace"], "app:acme/widgets");
         assert_eq!(json["approvalRef"], "mo-955iys");
         assert_eq!(json["status"], "pending_bootstrap");
-        assert_eq!(json["distributionTargets"][0]["vendor"], "apple");
+        assert!(json.get("generation").is_none());
+        assert!(json.get("createdAt").is_none());
+        assert!(json.get("updatedAt").is_none());
+
+        let target_json = &json["distributionTargets"][0];
+        assert_eq!(target_json["vendor"], "apple");
         assert_eq!(
-            json["distributionTargets"][0]["permissionTemplate"],
+            target_json["permissionTemplate"],
             "apple_per_app_key_shared_org_cert"
         );
+        assert!(target_json.get("enabled").is_none());
+        assert!(target_json.get("custodyMode").is_none());
+
+        let roundtrip: AppIdentityV1 = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, app);
     }
 }

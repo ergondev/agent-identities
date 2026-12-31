@@ -11,9 +11,9 @@ pub use app_identity::{
     DEFAULT_ALLOWED_REF_SCHEMES, DENY_NEVER_PRINT, DistributionStore, DistributionTargetV1,
     MAX_APP_IDENTIFIER_LEN, MAX_APP_IDENTITY_ID_LEN, MAX_APPROVAL_REF_LEN,
     MAX_DISTRIBUTION_TARGETS, MAX_GENERATION, MAX_SIGNING_CERT_REFS, PermissionTemplate,
-    SigningMaterialBroker, SigningMaterialHandle, SigningMaterialRequest, TargetPlatform,
-    validate_app_identity_id, validate_approval_ref, validate_opaque_ref_uri, validate_repository,
-    validate_signing_cert_ref,
+    SigningMaterialBroker, SigningMaterialHandle, SigningMaterialRequest, StoredAppIdentityRecord,
+    TargetPlatform, validate_app_identifier, validate_app_identity_id, validate_approval_ref,
+    validate_opaque_ref_uri, validate_repository, validate_signing_cert_ref,
 };
 pub use envelope::{ENVELOPE_VERSION, EncryptedEnvelope, EnvelopeKeyring, KeyMaterial, build_aad};
 pub use error::{CoreError, RotationError, StoreError};
