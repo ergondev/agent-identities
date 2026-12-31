@@ -1,3 +1,4 @@
+pub mod app_identity;
 pub mod envelope;
 pub mod error;
 pub mod model;
@@ -5,6 +6,12 @@ pub mod plugin;
 pub mod rotation;
 pub mod store;
 
+pub use app_identity::{
+    APP_IDENTITY_SCHEMA_V1, AppIdentityState, AppIdentityStore, AppIdentityV1, DENY_NEVER_PRINT,
+    DEFAULT_ALLOWED_REF_SCHEMES, DistributionStore, DistributionTargetV1, SigningMaterialBroker,
+    SigningMaterialHandle, SigningMaterialRequest, TargetPlatform, validate_opaque_ref_uri,
+    validate_repository,
+};
 pub use envelope::{ENVELOPE_VERSION, EncryptedEnvelope, EnvelopeKeyring, KeyMaterial, build_aad};
 pub use error::{CoreError, RotationError, StoreError};
 pub use model::{
