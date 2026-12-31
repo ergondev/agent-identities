@@ -7,10 +7,13 @@ pub mod rotation;
 pub mod store;
 
 pub use app_identity::{
-    APP_IDENTITY_SCHEMA_V1, AppIdentityState, AppIdentityStore, AppIdentityV1, DENY_NEVER_PRINT,
-    DEFAULT_ALLOWED_REF_SCHEMES, DistributionStore, DistributionTargetV1, SigningMaterialBroker,
-    SigningMaterialHandle, SigningMaterialRequest, TargetPlatform, validate_opaque_ref_uri,
-    validate_repository,
+    APP_IDENTITY_SCHEMA_V1, AppIdentityState, AppIdentityStore, AppIdentityV1,
+    DEFAULT_ALLOWED_REF_SCHEMES, DENY_NEVER_PRINT, DistributionStore, DistributionTargetV1,
+    MAX_APP_IDENTIFIER_LEN, MAX_APP_IDENTITY_ID_LEN, MAX_APPROVAL_REF_LEN,
+    MAX_DISTRIBUTION_TARGETS, MAX_GENERATION, MAX_SIGNING_CERT_REFS, PermissionTemplate,
+    SigningMaterialBroker, SigningMaterialHandle, SigningMaterialRequest, TargetPlatform,
+    validate_app_identity_id, validate_approval_ref, validate_opaque_ref_uri, validate_repository,
+    validate_signing_cert_ref,
 };
 pub use envelope::{ENVELOPE_VERSION, EncryptedEnvelope, EnvelopeKeyring, KeyMaterial, build_aad};
 pub use error::{CoreError, RotationError, StoreError};
