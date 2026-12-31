@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./favicon.svg" alt="agent-identities icon" width="96" height="96" />
+</p>
+
 # agent-identities
 
 Universal connected accounts, single-use rotating OAuth refresh tokens, federated identity, and an auth reverse proxy for AI agents.
